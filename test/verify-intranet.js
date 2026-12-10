@@ -4,11 +4,12 @@ const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const http = require('node:http');
+const os = require('node:os');
 const path = require('node:path');
 
+const TEST_TMP_DIR = path.join(os.tmpdir(), 'echoes-beneath-test');
 const SCRATCH_DB =
-  process.env.DB_PATH ||
-  '/home/antigravity/.gemini/jetski/brain/v1/default/jetski_remote_agents_3p_devbox/61045b72-a0eb-4d1a-88f9-216797288a6c/scratch/verify-test.db';
+  process.env.DB_PATH || path.join(TEST_TMP_DIR, 'verify-test.db');
 
 // Ensure clean test database before requiring db/server
 for (const suffix of ['', '-wal', '-shm']) {
@@ -616,8 +617,16 @@ async function run() {
     console.log('ALL INTRANET INTEGRATION TESTS PASSED');
   } finally {
     await new Promise((r) => setTimeout(r, 60));
+    if (typeof httpServer.closeAllConnections === 'function') {
+      httpServer.closeAllConnections();
+    }
     await new Promise((resolve) => httpServer.close(resolve));
     db.closeDb();
+    try {
+      fs.rmSync(TEST_TMP_DIR, { recursive: true, force: true });
+    } catch {
+      // ignore locked file cleanup on Windows
+    }
   }
 }
 
