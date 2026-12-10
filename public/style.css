@@ -683,7 +683,7 @@ input[type='password']:focus {
 
 .match-hud {
   display: grid;
-  grid-template-columns: repeat(4, auto) 1fr;
+  grid-template-columns: repeat(6, auto) 1fr;
   gap: 10px;
   padding: 8px 12px;
   border-radius: var(--radius-sm);
@@ -695,7 +695,7 @@ input[type='password']:focus {
 .hud-item {
   display: flex;
   flex-direction: column;
-  gap: 1px;
+  gap: 2px;
   padding-right: 10px;
   border-right: 1px solid var(--border-hairline);
 }
@@ -714,7 +714,7 @@ input[type='password']:focus {
 }
 
 .hud-value {
-  font-size: 0.86rem;
+  font-size: 0.85rem;
   font-weight: 700;
   white-space: nowrap;
   overflow: hidden;
@@ -733,11 +733,28 @@ input[type='password']:focus {
   color: var(--amber);
 }
 
+.dwell-meter {
+  width: 78px;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--bg-basalt);
+  border: 1px solid var(--border-strong);
+  overflow: hidden;
+  margin-top: 3px;
+}
+
+.dwell-fill {
+  width: 0%;
+  height: 100%;
+  background: var(--teal);
+  transition: width 0.08s linear, background-color 0.14s ease;
+}
+
 /* Canvas Viewport */
 .canvas-stage {
   position: relative;
   flex: 1;
-  min-height: 360px;
+  min-height: 380px;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -749,13 +766,59 @@ input[type='password']:focus {
 
 #game-canvas {
   display: block;
-  max-width: 100%;
-  max-height: 100%;
   width: 100%;
-  height: auto;
-  aspect-ratio: 19 / 13;
+  height: 100%;
   cursor: crosshair;
   outline: none;
+}
+
+.stage-fs-btn {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  z-index: 6;
+  padding: 5px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: rgba(17, 22, 29, 0.84);
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 0.74rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.stage-fs-btn:hover {
+  border-color: var(--amber);
+  color: var(--amber);
+}
+
+.transition-banner {
+  position: absolute;
+  top: 16px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 8;
+  pointer-events: none;
+}
+
+.transition-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  padding: 10px 18px;
+  border-radius: var(--radius-md);
+  background: rgba(17, 22, 29, 0.94);
+  border: 1px solid var(--amber);
+  color: #fef3c7;
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.65);
+  text-align: center;
+}
+
+.transition-card span {
+  font-size: 0.8rem;
+  color: var(--text-secondary);
 }
 
 .dpad-overlay {
@@ -1365,6 +1428,9 @@ input[type='password']:focus {
   .modifier-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
+  .match-hud {
+    grid-template-columns: repeat(3, 1fr);
+  }
 }
 
 @media (max-width: 960px) {
@@ -1379,3 +1445,71 @@ input[type='password']:focus {
     grid-template-rows: 240px 300px;
   }
 }
+
+.segmented-control--5 {
+  grid-template-columns: repeat(5, 1fr);
+}
+
+.ghost-mode-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 0.8rem;
+  color: #fecaca;
+}
+
+/* Fullscreen Arena Mode (ONLY game arena fills 100vw x 100vh) */
+body.is-game-fullscreen {
+  overflow: hidden;
+}
+
+body.is-game-fullscreen #topbar,
+body.is-game-fullscreen #presence-panel,
+body.is-game-fullscreen #comms-panel {
+  display: none !important;
+}
+
+body.is-game-fullscreen #workspace {
+  display: block;
+  padding: 0;
+}
+
+body.is-game-fullscreen #stage-panel {
+  border: none;
+  border-radius: 0;
+  padding: 0;
+  background: #06080b;
+}
+
+body.is-game-fullscreen #room-arena-view,
+#room-arena-view:fullscreen {
+  position: fixed;
+  inset: 0;
+  z-index: 45;
+  width: 100vw;
+  height: 100vh;
+  margin: 0;
+  padding: 10px 14px;
+  border-radius: 0;
+  background: #06080b;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+body.is-game-fullscreen #canvas-stage,
+#room-arena-view:fullscreen #canvas-stage {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  height: 100%;
+}
+
+body.is-game-fullscreen #game-canvas,
+#room-arena-view:fullscreen #game-canvas {
+  width: 100%;
+  height: 100%;
+}
+

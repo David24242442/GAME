@@ -294,10 +294,17 @@ const commitMatchTx = db.transaction(
 );
 
 function recordMatchOutcome(payload) {
-  if (dbClosed || !payload || !Array.isArray(payload.participants) || payload.participants.length === 0) {
+  if (dbClosed || !payload || !Array.isArray(payload.participants)) {
     return null;
   }
-  return commitMatchTx(payload);
+  const humanParticipants = payload.participants.filter((p) => !p.isBot && p.userId > 0);
+  if (humanParticipants.length === 0) {
+    return null;
+  }
+  return commitMatchTx({
+    ...payload,
+    participants: humanParticipants,
+  });
 }
 
 function getOfficeLeaderboard(limit = 30) {

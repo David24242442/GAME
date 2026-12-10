@@ -413,7 +413,7 @@ async function run() {
     );
     assert.equal(strikeBob.reason, 'immediate_repeat');
 
-    // Ghost Bob drops decoy vibration & preset ping
+    // Ghost Bob drops decoy vibration, preset ping, and sky boulder sabotage
     const decoyAck = await wsBob.emit('spectator_decoy', { x: 4, y: 4 }, true);
     assert.equal(decoyAck.ok, true);
     const decoyEv = await wsAlice.waitFor('decoy_vibration', (d) => d.byUsername === 'bob');
@@ -423,6 +423,15 @@ async function run() {
     assert.equal(pingAck.ok, true);
     const pingEv = await wsAlice.waitFor('spectator_ping_event', (p) => p.byUsername === 'bob');
     assert.equal(pingEv.label, 'Portal This Way!');
+
+    const skyAck = await wsBob.emit('spectator_sky_drop', { x: 4, y: 5 }, true);
+    assert.equal(skyAck.ok, true);
+    assert.equal(skyAck.hazard.type, 'sky');
+    const skySpawn = await wsAlice.waitFor(
+      'hazard_spawned',
+      (p) => p.hazards && p.hazards.some((h) => h.x === 4 && h.y === 5)
+    );
+    assert.ok(skySpawn.hazards.length >= 1);
 
     // Alice performs non-repeating alternating path E -> W -> E -> S inside guaranteed open spawn zone
     for (const dir of ['E', 'W', 'E', 'S']) {
@@ -470,7 +479,125 @@ async function run() {
     assert.ok(lbRes.body.leaderboard.some((u) => u.username === 'alice' && u.career_score > 0));
     assert.ok(lbRes.body.recentMatches.length >= 1);
 
-    // 6. Explicit Sign Out marks Alice Offline immediately
+    // 6. AI Rival Bot add/remove in Lobby
+    await wsAlice.emit('return_to_lobby', undefined, true);
+    const botAddRes = await wsAlice.emit('add_bot', {}, true);
+    assert.equal(botAddRes.ok, true);
+    assert.ok(botAddRes.room.members.some((m) => m.isBot && m.username === '[BOT] Nova'));
+    const botRemRes = await wsAlice.emit('remove_bot', {}, true);
+    assert.equal(botRemRes.ok, true);
+    assert.ok(!botRemRes.room.members.some((m) => m.isBot));
+
+    // 7. Stay-Still Sinkhole Swallow (custom maxDwellMs: 450ms)
+    const swallowRoom = await wsAlice.emit(
+      'create_room',
+      { name: 'Swallow Pit', memoryDepth: 1, maxDwellMs: 450, requireKeys: false },
+      true
+    );
+    assert.equal(swallowRoom.ok, true);
+    wsAlice.clearEvent('match_started');
+    wsAlice.clearEvent('player_swallowed');
+    await wsAlice.emit('start_match', undefined, true);
+    await wsAlice.waitFor('match_started');
+    const swallowedEv = await wsAlice.waitFor(
+      'player_swallowed',
+      (ev) => ev.username === 'alice',
+      3000
+    );
+    assert.equal(swallowedEv.kind, 'sinkhole');
+
+    // 8. Multi-Level Progression & Tiered First-to-Finish Race Scoring
+    const raceRoom = await wsAlice.emit(
+      'create_room',
+      {
+        name: 'Race Shaft',
+        memoryDepth: 1,
+        maxDwellMs: 9000,
+        requireKeys: false,
+        transitionDelayMs: 250,
+      },
+      true
+    );
+    assert.equal(raceRoom.ok, true);
+    await wsBob.emit('join_room', { roomCode: raceRoom.room.code }, true);
+
+    wsAlice.clearEvent('match_started');
+    wsBob.clearEvent('match_started');
+    wsAlice.clearEvent('level_cleared');
+    wsAlice.clearEvent('level_started');
+    wsBob.clearEvent('collapse_countdown');
+
+    await wsAlice.emit('start_match', undefined, true);
+    const raceState = await wsAlice.waitFor('match_started');
+    await wsBob.waitFor('match_started');
+
+    function findSafePortalPath(grid, start, memoryDepth) {
+      const h = grid.length;
+      const w = grid[0].length;
+      const deltas = { N: [0, -1], S: [0, 1], E: [1, 0], W: [-1, 0] };
+      const visited = new Set();
+      const q = [{ x: start.x, y: start.y, tail: [], path: [] }];
+      let head = 0;
+      while (head < q.length && head < 35000) {
+        const cur = q[head++];
+        if (grid[cur.y][cur.x] === 2) return cur.path;
+        for (const [dir, [dx, dy]] of Object.entries(deltas)) {
+          const nx = cur.x + dx;
+          const ny = cur.y + dy;
+          if (nx < 0 || nx >= w || ny < 0 || ny >= h) continue;
+          const tile = grid[ny][nx];
+          if (tile === 1 || tile === 4 || tile === 5) continue;
+          if (checkMoveViolation(cur.tail, dir, memoryDepth).violated) continue;
+          const nextTail = cur.tail.concat(dir).slice(-3);
+          const key = `${nx},${ny}:${nextTail.join('')}`;
+          if (!visited.has(key)) {
+            visited.add(key);
+            q.push({ x: nx, y: ny, tail: nextTail, path: cur.path.concat(dir) });
+          }
+        }
+      }
+      throw new Error('Pathfinder could not reach portal');
+    }
+
+    const aliceSpawn = raceState.players.find((p) => p.username === 'alice');
+    const bobSpawn = raceState.players.find((p) => p.username === 'bob');
+    const alicePath = findSafePortalPath(raceState.grid, aliceSpawn, 1);
+    const bobPath = findSafePortalPath(raceState.grid, bobSpawn, 1);
+
+    async function walkPath(client, pathDirs, delayBeforeStartMs = 0) {
+      if (delayBeforeStartMs > 0) {
+        await new Promise((r) => setTimeout(r, delayBeforeStartMs));
+      }
+      let lastRes = null;
+      for (const dir of pathDirs) {
+        await new Promise((r) => setTimeout(r, 95));
+        lastRes = await client.emit('player_move', { dir }, true);
+        if (lastRes.escaped) break;
+      }
+      return lastRes;
+    }
+
+    // Walk Alice & Bob concurrently with Bob starting 350ms later so Alice finishes 1st
+    const [aliceRaceRes, bobRaceRes] = await Promise.all([
+      walkPath(wsAlice, alicePath, 0),
+      walkPath(wsBob, bobPath, 350),
+    ]);
+    assert.equal(aliceRaceRes.escaped, true);
+    assert.equal(bobRaceRes.escaped, true);
+    assert.ok(
+      aliceRaceRes.score > bobRaceRes.score,
+      `Expected 1st finisher score (${aliceRaceRes.score}) > 2nd finisher (${bobRaceRes.score})`
+    );
+
+    const clearedEv = await wsAlice.waitFor('level_cleared');
+    assert.equal(clearedEv.level, 1);
+    assert.equal(clearedEv.nextLevel, 2);
+
+    const lv2Started = await wsAlice.waitFor('level_started');
+    assert.equal(lv2Started.level, 2);
+    assert.equal(lv2Started.levelName, 'Fractured Caverns');
+
+    // 9. Explicit Sign Out marks Alice Offline immediately
     wsBob.clearEvent('presence_snapshot');
     const logoutRes = await apiJson(baseUrl, '/api/auth/logout', {
       method: 'POST',

@@ -137,6 +137,20 @@
               </p>
             </div>
 
+            <div class="field-group">
+              <span class="field-label">Starting Depth Level (Escalates Automatically on Escape)</span>
+              <div class="segmented-control segmented-control--5" id="room-level-group" role="radiogroup" aria-label="Starting Level">
+                <button type="button" class="seg-btn is-active" data-level="1">Lv 1</button>
+                <button type="button" class="seg-btn" data-level="2">Lv 2</button>
+                <button type="button" class="seg-btn" data-level="3">Lv 3</button>
+                <button type="button" class="seg-btn" data-level="4">Lv 4</button>
+                <button type="button" class="seg-btn" data-level="5">Lv 5</button>
+              </div>
+              <p class="field-hint" id="level-hint">
+                Lv 1 Upper Shaft: 1 relay key, sky boulders, ground spikes &amp; 4.2s sinkhole limit.
+              </p>
+            </div>
+
             <button type="submit" id="btn-create-room" class="btn btn-primary btn-block">Create Room &amp; Enter Lobby</button>
           </form>
 
@@ -159,11 +173,15 @@
           <div class="arena-title-group">
             <h2 id="arena-room-name">Expedition Room</h2>
             <span class="code-pill" id="arena-room-code">------</span>
+            <span class="meta-pill" id="arena-level-badge">Lv 1/5 &middot; Upper Shaft</span>
             <span class="meta-pill" id="arena-depth-badge">1-Step Memory</span>
             <span class="meta-pill" id="arena-visibility-badge">Public</span>
           </div>
           <div class="arena-actions">
+            <button type="button" id="btn-add-bot" class="btn btn-secondary btn-sm" hidden>+ Rival Bot</button>
+            <button type="button" id="btn-remove-bot" class="btn btn-secondary btn-sm" hidden>- Bot</button>
             <button type="button" id="btn-copy-link" class="btn btn-secondary btn-sm">Copy Intranet Link</button>
+            <button type="button" id="btn-fullscreen" class="btn btn-secondary btn-sm" title="Expand arena to full screen (Hotkey: F)">&#x26F6; Full Screen</button>
             <button type="button" id="btn-start-match" class="btn btn-primary btn-sm" hidden>Launch Expedition</button>
             <button type="button" id="btn-return-lobby" class="btn btn-primary btn-sm" hidden>Return to Lobby</button>
             <button type="button" id="btn-leave-room" class="btn btn-secondary btn-sm">Leave Room</button>
@@ -177,8 +195,18 @@
             <span class="hud-value" id="hud-phase">Lobby Sandbox</span>
           </div>
           <div class="hud-item">
-            <span class="hud-label">Timer</span>
-            <span class="hud-value tabular" id="match-timer">02:00</span>
+            <span class="hud-label">Portal Keys</span>
+            <span class="hud-value tabular" id="hud-keys">0/1 Sealed</span>
+          </div>
+          <div class="hud-item">
+            <span class="hud-label">Sinkhole Timer</span>
+            <div class="dwell-meter" id="hud-dwell-wrap" title="Keep moving! Standing still opens a sinkhole under your feet.">
+              <div class="dwell-fill" id="hud-dwell-bar"></div>
+            </div>
+          </div>
+          <div class="hud-item">
+            <span class="hud-label">Collapse</span>
+            <span class="hud-value tabular" id="match-timer">01:50</span>
           </div>
           <div class="hud-item">
             <span class="hud-label">Status</span>
@@ -198,12 +226,22 @@
         <div class="canvas-stage" id="canvas-stage">
           <canvas id="game-canvas" width="912" height="624"></canvas>
 
+          <button type="button" id="btn-stage-fullscreen" class="stage-fs-btn" title="Toggle Full Screen (F)">&#x26F6; Expand</button>
+
           <!-- Touch / On-screen directional pad for mobile or mouse users -->
           <div class="dpad-overlay" id="dpad-overlay" aria-label="Directional Controls">
             <button type="button" class="dpad-btn dpad-n" data-dir="N" aria-label="Move North">&uarr;</button>
             <button type="button" class="dpad-btn dpad-w" data-dir="W" aria-label="Move West">&larr;</button>
             <button type="button" class="dpad-btn dpad-s" data-dir="S" aria-label="Move South">&darr;</button>
             <button type="button" class="dpad-btn dpad-e" data-dir="E" aria-label="Move East">&rarr;</button>
+          </div>
+
+          <!-- Level Descent / Hurry-Up Collapse Overlay -->
+          <div class="transition-banner" id="level-transition-banner" hidden>
+            <div class="transition-card">
+              <strong id="transition-title">LEVEL CLEARED!</strong>
+              <span id="transition-subtext">Descending to next sector...</span>
+            </div>
           </div>
 
           <!-- Match Ended Banner -->
@@ -243,8 +281,12 @@
 
         <!-- Ghost Spectator Controls (visible when eliminated during match) -->
         <div class="ghost-controls" id="ghost-controls" hidden>
-          <div class="ghost-banner">
-            <strong>Ghost Spectator Mode:</strong> Click any cavern tile to drop a decoy floor tremor, or trigger an acoustic ping:
+          <div class="ghost-mode-row">
+            <strong>Ghost Spectator Mode:</strong>
+            <div class="ghost-ping-buttons">
+              <button type="button" class="btn btn-primary btn-xs" id="btn-ghost-mode-decoy">Click: Decoy Tremor</button>
+              <button type="button" class="btn btn-secondary btn-xs" id="btn-ghost-mode-sky">Click: Drop Sky Boulder</button>
+            </div>
           </div>
           <div class="ghost-ping-buttons">
             <button type="button" class="btn btn-secondary btn-xs" id="btn-ping-tremor" data-preset="tremor">Tremor Nearby?</button>

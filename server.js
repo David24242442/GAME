@@ -35,9 +35,140 @@ const TOKEN_SECRET = getOrCreateSecret(DATA_DIR);
 
 const LOBBY_WIDTH = 15;
 const LOBBY_HEIGHT = 9;
-const MATCH_WIDTH = 19;
-const MATCH_HEIGHT = 13;
-const MATCH_DURATION_SEC = 120;
+const MAX_LEVEL = 5;
+
+const LEVEL_CONFIGS = [
+  null,
+  {
+    level: 1,
+    name: 'Upper Shaft',
+    width: 19,
+    height: 13,
+    keyCount: 1,
+    crumbleRatio: 0.06,
+    forceMemoryDepth: 1,
+    forceDeepEcho: false,
+    shiftingPortals: false,
+    maxDwellMs: 4200,
+    skyIntervalMs: 2200,
+    skyBatch: 2,
+    skyWarnMs: 1350,
+    groundIntervalMs: 2600,
+    groundBatch: 2,
+    groundWarnMs: 1300,
+    pillarBias: 0.16,
+    scoreMult: 1.0,
+    durationSec: 110,
+  },
+  {
+    level: 2,
+    name: 'Fractured Caverns',
+    width: 21,
+    height: 13,
+    keyCount: 2,
+    crumbleRatio: 0.11,
+    forceMemoryDepth: 1,
+    forceDeepEcho: false,
+    shiftingPortals: false,
+    maxDwellMs: 3500,
+    skyIntervalMs: 1800,
+    skyBatch: 3,
+    skyWarnMs: 1200,
+    groundIntervalMs: 2150,
+    groundBatch: 2,
+    groundWarnMs: 1150,
+    pillarBias: 0.19,
+    scoreMult: 1.35,
+    durationSec: 115,
+  },
+  {
+    level: 3,
+    name: 'Echoing Labyrinth',
+    width: 21,
+    height: 15,
+    keyCount: 3,
+    crumbleRatio: 0.15,
+    forceMemoryDepth: 2,
+    forceDeepEcho: false,
+    shiftingPortals: false,
+    maxDwellMs: 2950,
+    skyIntervalMs: 1500,
+    skyBatch: 3,
+    skyWarnMs: 1050,
+    groundIntervalMs: 1800,
+    groundBatch: 3,
+    groundWarnMs: 1050,
+    pillarBias: 0.21,
+    scoreMult: 1.75,
+    durationSec: 120,
+  },
+  {
+    level: 4,
+    name: 'Tectonic Maw',
+    width: 23,
+    height: 15,
+    keyCount: 3,
+    crumbleRatio: 0.19,
+    forceMemoryDepth: 2,
+    forceDeepEcho: true,
+    shiftingPortals: false,
+    maxDwellMs: 2450,
+    skyIntervalMs: 1250,
+    skyBatch: 4,
+    skyWarnMs: 950,
+    groundIntervalMs: 1500,
+    groundBatch: 4,
+    groundWarnMs: 950,
+    pillarBias: 0.22,
+    scoreMult: 2.2,
+    durationSec: 125,
+  },
+  {
+    level: 5,
+    name: 'The Abyssal Core',
+    width: 25,
+    height: 15,
+    keyCount: 4,
+    crumbleRatio: 0.22,
+    forceMemoryDepth: 2,
+    forceDeepEcho: true,
+    shiftingPortals: true,
+    maxDwellMs: 2050,
+    skyIntervalMs: 1050,
+    skyBatch: 5,
+    skyWarnMs: 880,
+    groundIntervalMs: 1250,
+    groundBatch: 5,
+    groundWarnMs: 880,
+    pillarBias: 0.23,
+    scoreMult: 3.0,
+    durationSec: 130,
+  },
+];
+
+function getLevelConfig(level, baseMemoryDepth = 1, activeModifiers = [], roomOpts = {}) {
+  const clamped = Math.max(1, Math.min(MAX_LEVEL, Number(level) || 1));
+  const base = LEVEL_CONFIGS[clamped];
+  const memoryDepth = Math.max(baseMemoryDepth === 2 ? 2 : 1, base.forceMemoryDepth);
+  const deepEcho = base.forceDeepEcho || activeModifiers.includes('deep_echo');
+  const maxDwellMs = roomOpts.customMaxDwellMs
+    ? Math.max(400, Math.min(10000, Number(roomOpts.customMaxDwellMs)))
+    : base.maxDwellMs;
+  const keyCount = roomOpts.requireKeys === false ? 0 : base.keyCount;
+  return {
+    ...base,
+    memoryDepth,
+    deepEcho,
+    maxDwellMs,
+    keyCount,
+  };
+}
+
+const BOT_PROFILES = [
+  { userId: -101, username: '[BOT] Nova', avatarId: 'lynx' },
+  { userId: -102, username: '[BOT] Rex', avatarId: 'driller' },
+  { userId: -103, username: '[BOT] Echo', avatarId: 'cipher' },
+];
 
 const MODIFIERS = {
   darkout: {
@@ -118,11 +249,8 @@ function setAuthCookie(res, token) {
 // Live Presence & Room State Stores
 // ---------------------------------------------------------------------------
 
-// userId -> { sockets: Set<socket>, status: 'In Lobby'|'In Match'|'Idle', roomCode: string|null, lastActiveAt: number }
 const onlineUsers = new Map();
-// roomCode -> Room object
 const rooms = new Map();
-// Global lounge chat ring buffer
 const loungeChatHistory = [];
 
 function getPresencePayload() {
@@ -253,7 +381,6 @@ app.post('/api/auth/avatar', (req, res) => {
     const { avatarId } = req.body || {};
     const updated = db.updateAvatar(user.id, avatarId);
 
-    // Reflect new avatar immediately inside active room & match
     const live = onlineUsers.get(user.id);
     if (live && live.roomCode && rooms.has(live.roomCode)) {
       const room = rooms.get(live.roomCode);
@@ -281,10 +408,10 @@ app.get('/api/leaderboard', (_req, res) => {
 });
 
 // ---------------------------------------------------------------------------
-// "Never Repeat Yourself" Engine & Procedural Cavern Generator
+// "Never Repeat Yourself" Engine & Multi-Level Procedural Cavern Generator
 // ---------------------------------------------------------------------------
 
-function checkMoveViolation(history, dir, memoryDepth, activeModifiers = []) {
+function checkMoveViolation(history, dir, memoryDepth, activeModifiers = [], forceDeepEcho = false) {
   const len = history.length;
   if (len >= 1 && history[len - 1] === dir) {
     return {
@@ -302,7 +429,7 @@ function checkMoveViolation(history, dir, memoryDepth, activeModifiers = []) {
       };
     }
   }
-  if (activeModifiers.includes('deep_echo') && len >= 2) {
+  if ((forceDeepEcho || activeModifiers.includes('deep_echo')) && len >= 2) {
     const prev = history[len - 1];
     const transition = `${prev}>${dir}`;
     const startIdx = Math.max(0, len - 5);
@@ -319,85 +446,157 @@ function checkMoveViolation(history, dir, memoryDepth, activeModifiers = []) {
   return { violated: false, reason: null, patternLabel: null };
 }
 
-function isMapSolvable(grid, spawns, memoryDepth, activeModifiers) {
+function canReachTargets(grid, start, targets, memoryDepth, activeModifiers, forceDeepEcho, blockCrumble = false) {
   const height = grid.length;
   const width = grid[0].length;
-  const useDeepEcho = activeModifiers.includes('deep_echo');
+  const useDeepEcho = forceDeepEcho || activeModifiers.includes('deep_echo');
   const dirKeys = ['N', 'S', 'E', 'W'];
+  const remaining = new Set(targets.map((t) => `${t.x},${t.y}`));
 
-  for (const sp of spawns) {
-    const visited = new Set();
-    const queue = [{ x: sp.x, y: sp.y, tail: [] }];
-    let head = 0;
-    let reachedPortal = false;
+  const visited = new Set();
+  const queue = [{ x: start.x, y: start.y, tail: [] }];
+  let head = 0;
 
-    while (head < queue.length && head < 45000) {
-      const cur = queue[head++];
-      if (grid[cur.y][cur.x] === 2) {
-        reachedPortal = true;
-        break;
-      }
-      for (const dir of dirKeys) {
-        const delta = DIRS[dir];
-        const nx = cur.x + delta.dx;
-        const ny = cur.y + delta.dy;
-        if (nx < 0 || nx >= width || ny < 0 || ny >= height) continue;
-        if (grid[ny][nx] === 1) continue;
+  while (head < queue.length && head < 55000 && remaining.size > 0) {
+    const cur = queue[head++];
+    remaining.delete(`${cur.x},${cur.y}`);
+    if (remaining.size === 0) return true;
 
-        const check = checkMoveViolation(cur.tail, dir, memoryDepth, activeModifiers);
-        if (check.violated) continue;
+    for (const dir of dirKeys) {
+      const delta = DIRS[dir];
+      const nx = cur.x + delta.dx;
+      const ny = cur.y + delta.dy;
+      if (nx < 0 || nx >= width || ny < 0 || ny >= height) continue;
+      const tile = grid[ny][nx];
+      if (tile === 1 || tile === 5 || (blockCrumble && tile === 4)) continue;
 
-        const nextTail = cur.tail.concat(dir).slice(useDeepEcho ? -5 : -3);
-        const key = `${nx},${ny}:${nextTail.join('')}`;
-        if (!visited.has(key)) {
-          visited.add(key);
-          queue.push({ x: nx, y: ny, tail: nextTail });
-        }
+      const check = checkMoveViolation(cur.tail, dir, memoryDepth, activeModifiers, forceDeepEcho);
+      if (check.violated) continue;
+
+      const nextTail = cur.tail.concat(dir).slice(useDeepEcho ? -5 : -3);
+      const key = `${nx},${ny}:${nextTail.join('')}`;
+      if (!visited.has(key)) {
+        visited.add(key);
+        queue.push({ x: nx, y: ny, tail: nextTail });
       }
     }
-
-    if (!reachedPortal) return false;
   }
+
+  return remaining.size === 0;
+}
+
+function isMapSolvable(grid, spawns, memoryDepth, activeModifiers, extraTargets = [], forceDeepEcho = false, blockCrumble = false) {
+  const height = grid.length;
+  const width = grid[0].length;
+  const portals = [];
+  for (let y = 0; y < height; y += 1) {
+    for (let x = 0; x < width; x += 1) {
+      if (grid[y][x] === 2) portals.push({ x, y });
+    }
+  }
+  if (portals.length === 0) return false;
+
+  for (const sp of spawns) {
+    // Must reach at least one portal
+    let reachedAnyPortal = false;
+    for (const p of portals) {
+      if (canReachTargets(grid, sp, [p], memoryDepth, activeModifiers, forceDeepEcho, blockCrumble)) {
+        reachedAnyPortal = true;
+        break;
+      }
+    }
+    if (!reachedAnyPortal) return false;
+  }
+
+  // Primary spawn must be able to reach every key, and every key must reach a portal
+  if (extraTargets.length > 0 && spawns.length > 0) {
+    if (!canReachTargets(grid, spawns[0], extraTargets, memoryDepth, activeModifiers, forceDeepEcho, blockCrumble)) {
+      return false;
+    }
+    for (const kt of extraTargets) {
+      let keyToPortal = false;
+      for (const p of portals) {
+        if (canReachTargets(grid, kt, [p], memoryDepth, activeModifiers, forceDeepEcho, blockCrumble)) {
+          keyToPortal = true;
+          break;
+        }
+      }
+      if (!keyToPortal) return false;
+    }
+  }
+
   return true;
 }
 
-function generateCavernMap(memoryDepth, activeModifiers) {
-  const width = MATCH_WIDTH;
-  const height = MATCH_HEIGHT;
-  const spawns = [
-    { x: 1, y: 3 },
-    { x: 1, y: 6 },
-    { x: 1, y: 9 },
-    { x: 2, y: 4 },
-    { x: 2, y: 8 },
-  ];
-  const portals = [
-    { x: width - 2, y: 3 },
-    { x: width - 2, y: 9 },
-  ];
-  const shardTargetCount = activeModifiers.includes('rich_vein') ? 8 : 4;
+function generateCavernMap(levelCfgOrDepth, activeModifiers = [], legacyOpts = {}) {
+  const levelCfg =
+    typeof levelCfgOrDepth === 'object' && levelCfgOrDepth !== null
+      ? levelCfgOrDepth
+      : getLevelConfig(1, levelCfgOrDepth, activeModifiers, legacyOpts);
 
-  const isReserved = (x, y) => {
+  const { width, height, memoryDepth, deepEcho, keyCount, crumbleRatio, pillarBias } = levelCfg;
+  const midY = Math.floor(height / 2);
+
+  const spawns = [
+    { x: 1, y: Math.max(2, midY - 3) },
+    { x: 1, y: midY },
+    { x: 1, y: Math.min(height - 3, midY + 3) },
+    { x: 2, y: Math.max(2, midY - 2) },
+    { x: 2, y: Math.min(height - 3, midY + 2) },
+  ];
+
+  const portals =
+    levelCfg.level >= 4
+      ? [
+          { x: width - 2, y: 2 },
+          { x: width - 2, y: midY },
+          { x: width - 2, y: height - 3 },
+        ]
+      : [
+          { x: width - 2, y: Math.max(2, midY - 3) },
+          { x: width - 2, y: Math.min(height - 3, midY + 3) },
+        ];
+
+  const keyZoneTemplates = [
+    { xMin: Math.floor(width * 0.32), xMax: Math.floor(width * 0.55), yMin: 1, yMax: Math.max(2, midY - 1) },
+    { xMin: Math.floor(width * 0.35), xMax: Math.floor(width * 0.62), yMin: Math.min(height - 3, midY + 1), yMax: height - 2 },
+    { xMin: Math.floor(width * 0.56), xMax: width - 4, yMin: 2, yMax: height - 3 },
+    { xMin: Math.floor(width * 0.25), xMax: Math.floor(width * 0.48), yMin: Math.max(2, midY - 2), yMax: Math.min(height - 3, midY + 2) },
+  ];
+
+  const isReserved = (x, y, keysList = []) => {
     for (const s of spawns) {
       if (Math.abs(s.x - x) <= 1 && Math.abs(s.y - y) <= 1) return true;
     }
     for (const p of portals) {
       if (Math.abs(p.x - x) <= 1 && Math.abs(p.y - y) <= 1) return true;
     }
+    for (const k of keysList) {
+      if (Math.abs(k.x - x) <= 1 && Math.abs(k.y - y) <= 1) return true;
+    }
     return false;
   };
 
   let grid = null;
-  for (let attempt = 0; attempt < 35; attempt += 1) {
-    const candidate = Array.from({ length: height }, () => Array(width).fill(0));
+  let keys = [];
 
-    // Outer perimeter subtle stone framing? Keep border walkable or framed cleanly:
-    // Let's frame corners lightly and scatter internal pillars (~17%) avoiding spawn/portal zones
+  for (let attempt = 0; attempt < 35; attempt += 1) {
+    const candidateKeys = [];
+    for (let ki = 0; ki < keyCount; ki += 1) {
+      const z = keyZoneTemplates[ki % keyZoneTemplates.length];
+      let kx = z.xMin + Math.floor(Math.random() * Math.max(1, z.xMax - z.xMin + 1));
+      let ky = z.yMin + Math.floor(Math.random() * Math.max(1, z.yMax - z.yMin + 1));
+      while (candidateKeys.some((other) => other.x === kx && other.y === ky)) {
+        kx = Math.min(width - 4, kx + 1);
+      }
+      candidateKeys.push({ id: `key_${ki + 1}`, x: kx, y: ky, activated: false });
+    }
+
+    const candidate = Array.from({ length: height }, () => Array(width).fill(0));
     for (let y = 0; y < height; y += 1) {
       for (let x = 0; x < width; x += 1) {
-        if (isReserved(x, y)) continue;
-        // Leave top/bottom edges mostly open so players always have maneuvering room
-        const edgeBias = y === 0 || y === height - 1 ? 0.08 : 0.19;
+        if (isReserved(x, y, candidateKeys)) continue;
+        const edgeBias = y === 0 || y === height - 1 ? 0.08 : pillarBias;
         if (Math.random() < edgeBias) {
           candidate[y][x] = 1;
         }
@@ -408,42 +607,78 @@ function generateCavernMap(memoryDepth, activeModifiers) {
       candidate[p.y][p.x] = 2;
     }
 
-    if (isMapSolvable(candidate, spawns.slice(0, 3), memoryDepth, activeModifiers)) {
+    if (
+      isMapSolvable(
+        candidate,
+        spawns.slice(0, 3),
+        memoryDepth,
+        activeModifiers,
+        candidateKeys,
+        deepEcho,
+        false
+      )
+    ) {
       grid = candidate;
+      keys = candidateKeys;
       break;
     }
   }
 
-  // Deterministic fallback guaranteed solvable under all rules
+  // Deterministic guaranteed-solvable fallback
   if (!grid) {
     grid = Array.from({ length: height }, () => Array(width).fill(0));
-    const pillarCoords = [
-      [5, 2], [5, 6], [5, 10],
-      [9, 4], [9, 8],
-      [13, 2], [13, 6], [13, 10],
-    ];
-    for (const [px, py] of pillarCoords) {
-      grid[py][px] = 1;
+    const pillarCols = [Math.floor(width * 0.28), Math.floor(width * 0.52), Math.floor(width * 0.74)];
+    for (const px of pillarCols) {
+      grid[2][px] = 1;
+      grid[midY][px] = 1;
+      grid[height - 3][px] = 1;
     }
     for (const p of portals) {
       grid[p.y][p.x] = 2;
     }
+    keys = [];
+    for (let ki = 0; ki < keyCount; ki += 1) {
+      const z = keyZoneTemplates[ki % keyZoneTemplates.length];
+      const kx = Math.min(width - 4, z.xMin + ki);
+      const ky = Math.min(height - 2, z.yMin + (ki % 2));
+      grid[ky][kx] = 0;
+      keys.push({ id: `key_${ki + 1}`, x: kx, y: ky, activated: false });
+    }
   }
 
-  // Place Echo Shards on open floor tiles away from immediate spawn/portal cells
-  const floorCandidates = [];
+  // Sprinkle crumbling floor slabs (4) without breaking solid-ground solvability
   for (let y = 1; y < height - 1; y += 1) {
     for (let x = 4; x < width - 3; x += 1) {
-      if (grid[y][x] === 0 && !isReserved(x, y)) {
+      if (grid[y][x] !== 0 || isReserved(x, y, keys)) continue;
+      if (Math.random() < crumbleRatio) {
+        grid[y][x] = 4;
+      }
+    }
+  }
+  if (!isMapSolvable(grid, spawns.slice(0, 3), memoryDepth, activeModifiers, keys, deepEcho, true)) {
+    // Strip crumbling flags if any blocked a core route
+    for (let y = 0; y < height; y += 1) {
+      for (let x = 0; x < width; x += 1) {
+        if (grid[y][x] === 4) grid[y][x] = 0;
+      }
+    }
+  }
+
+  // Gather open floor candidates for Echo Shards & Power-Ups
+  const floorCandidates = [];
+  for (let y = 1; y < height - 1; y += 1) {
+    for (let x = 3; x < width - 3; x += 1) {
+      if (grid[y][x] === 0 && !isReserved(x, y, keys)) {
         floorCandidates.push({ x, y });
       }
     }
   }
-  // Fisher-Yates shuffle
   for (let i = floorCandidates.length - 1; i > 0; i -= 1) {
     const j = Math.floor(Math.random() * (i + 1));
     [floorCandidates[i], floorCandidates[j]] = [floorCandidates[j], floorCandidates[i]];
   }
+
+  const shardTargetCount = activeModifiers.includes('rich_vein') ? 8 : 4;
   const shards = floorCandidates.slice(0, shardTargetCount).map((pos, idx) => ({
     id: `shard_${idx + 1}`,
     x: pos.x,
@@ -451,7 +686,28 @@ function generateCavernMap(memoryDepth, activeModifiers) {
     collected: false,
   }));
 
-  return { width, height, grid, spawns, portals, shards };
+  const powerupTypes = ['shield', 'phase', 'quake'];
+  const powerups = floorCandidates
+    .slice(shardTargetCount, shardTargetCount + 3)
+    .map((pos, idx) => ({
+      id: `pwr_${idx + 1}`,
+      type: powerupTypes[idx % powerupTypes.length],
+      x: pos.x,
+      y: pos.y,
+      collected: false,
+    }));
+
+  return {
+    width,
+    height,
+    grid,
+    spawns,
+    portals,
+    keys,
+    portalsUnlocked: keys.length === 0,
+    shards,
+    powerups,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -476,6 +732,7 @@ function serializeRoomSummary(room) {
     name: room.name,
     isPrivate: room.isPrivate,
     memoryDepth: room.memoryDepth,
+    startLevel: room.startLevel,
     state: room.state,
     hostUserId: room.hostUserId,
     playerCount: room.members.size,
@@ -500,12 +757,15 @@ function broadcastRoomsList() {
 function computeActiveModifiers(room) {
   const counts = {};
   for (const modId of Object.keys(MODIFIERS)) counts[modId] = 0;
+  let humanCount = 0;
   for (const member of room.members.values()) {
+    if (member.isBot) continue;
+    humanCount += 1;
     for (const modId of member.votes) {
       if (counts[modId] !== undefined) counts[modId] += 1;
     }
   }
-  const threshold = Math.max(1, Math.ceil(room.members.size / 2));
+  const threshold = Math.max(1, Math.ceil(humanCount / 2));
   const active = [];
   for (const [modId, count] of Object.entries(counts)) {
     if (count >= threshold) active.push(modId);
@@ -520,6 +780,7 @@ function serializeRoomState(room) {
     name: room.name,
     isPrivate: room.isPrivate,
     memoryDepth: room.memoryDepth,
+    startLevel: room.startLevel,
     state: room.state,
     hostUserId: room.hostUserId,
     lobbyWidth: LOBBY_WIDTH,
@@ -531,6 +792,7 @@ function serializeRoomState(room) {
       userId: m.userId,
       username: m.username,
       avatarId: m.avatarId,
+      isBot: Boolean(m.isBot),
       x: m.x,
       y: m.y,
       facing: m.facing,
@@ -548,13 +810,15 @@ function broadcastRoomState(room) {
 function serializeMatchState(room) {
   if (!room.match) return null;
   const m = room.match;
-  const elapsed = Math.floor((Date.now() - m.startedAt) / 1000);
-  const remainingSec = Math.max(0, m.durationSec - elapsed);
+  const now = Date.now();
+  const remainingSec = Math.max(0, Math.ceil((m.stageDeadlineAt - now) / 1000));
+
   const players = Array.from(m.players.values())
     .map((p) => ({
       userId: p.userId,
       username: p.username,
       avatarId: p.avatarId,
+      isBot: Boolean(p.isBot),
       x: p.x,
       y: p.y,
       facing: p.facing,
@@ -563,6 +827,9 @@ function serializeMatchState(room) {
       streak: p.streak,
       maxStreak: p.maxStreak,
       shards: p.shards,
+      shields: p.shields,
+      firstFinishes: p.firstFinishes,
+      dwellMs: p.status === 'alive' ? Math.max(0, now - p.tileEnteredAt) : 0,
       actionHistory: p.actionHistory.slice(-8),
       eliminatedReason: p.eliminatedReason,
     }))
@@ -573,14 +840,28 @@ function serializeMatchState(room) {
 
   return {
     roomCode: room.code,
+    level: m.level,
+    maxLevel: MAX_LEVEL,
+    levelName: m.levelCfg.name,
     memoryDepth: m.memoryDepth,
+    deepEcho: m.levelCfg.deepEcho,
+    maxDwellMs: m.levelCfg.maxDwellMs,
+    shiftingPortals: m.levelCfg.shiftingPortals,
+    activePortalIndex: m.activePortalIndex,
     activeModifiers: m.activeModifiers,
     width: m.map.width,
     height: m.map.height,
     grid: m.map.grid,
+    portals: m.map.portals,
+    keys: m.map.keys,
+    portalsUnlocked: m.map.portalsUnlocked,
     shards: m.map.shards,
+    powerups: m.map.powerups,
+    hazards: m.hazards,
+    hurryUpActive: m.hurryUpActive,
     remainingSec,
     ended: m.ended,
+    transitioning: m.transitioning,
     players,
   };
 }
@@ -593,6 +874,7 @@ function broadcastMatchState(room) {
 function syncMemberPresenceStatus(room) {
   const nextStatus = room.state === 'match' ? 'In Match' : 'In Lobby';
   for (const member of room.members.values()) {
+    if (member.isBot) continue;
     const live = onlineUsers.get(member.userId);
     if (live) {
       live.status = nextStatus;
@@ -602,29 +884,47 @@ function syncMemberPresenceStatus(room) {
   broadcastPresence();
 }
 
+function clearMatchTimers(match) {
+  if (!match) return;
+  if (match.tickTimer) {
+    clearInterval(match.tickTimer);
+    match.tickTimer = null;
+  }
+  if (match.nextStageTimer) {
+    clearTimeout(match.nextStageTimer);
+    match.nextStageTimer = null;
+  }
+}
+
 function endMatch(room, reason = 'completed') {
   if (!room.match || room.match.ended) return;
   room.match.ended = true;
-  if (room.match.timer) {
-    clearInterval(room.match.timer);
-    room.match.timer = null;
-  }
+  room.match.transitioning = false;
+  clearMatchTimers(room.match);
 
   const durationSec = Math.max(
     1,
-    Math.floor((Date.now() - room.match.startedAt) / 1000)
+    Math.floor((Date.now() - room.match.matchStartedAt) / 1000)
   );
   const participants = Array.from(room.match.players.values()).map((p) => ({
     userId: p.userId,
     username: p.username,
     avatarId: p.avatarId,
+    isBot: Boolean(p.isBot),
     score: p.score,
     status: p.status,
     maxStreak: p.maxStreak,
     shards: p.shards,
+    firstFinishes: p.firstFinishes,
+    highestLevel: room.match.level,
   }));
 
-  const outcome = db.recordMatchOutcome({
+  const sortedAll = [...participants].sort((a, b) => {
+    if (b.score !== a.score) return b.score - a.score;
+    return b.maxStreak - a.maxStreak;
+  });
+
+  const dbOutcome = db.recordMatchOutcome({
     roomCode: room.code,
     memoryDepth: room.match.memoryDepth,
     modifiers: room.match.activeModifiers,
@@ -632,10 +932,19 @@ function endMatch(room, reason = 'completed') {
     participants,
   });
 
+  const outcome = {
+    matchId: dbOutcome ? dbOutcome.matchId : null,
+    winner: sortedAll.length > 0 && sortedAll[0].score > 0 ? sortedAll[0] : null,
+    summary: sortedAll,
+    highestLevel: room.match.level,
+    playedAt: new Date().toISOString(),
+  };
+
   broadcastMatchState(room);
   io.to(`room:${room.code}`).emit('match_ended', {
     reason,
     durationSec,
+    levelReached: room.match.level,
     outcome,
   });
   io.emit('leaderboard_snapshot', {
@@ -644,76 +953,647 @@ function endMatch(room, reason = 'completed') {
   });
 }
 
-function checkMatchCompletion(room) {
-  if (!room.match || room.match.ended) return;
+function checkStageCompletion(room) {
+  if (!room.match || room.match.ended || room.match.transitioning) return;
   const players = Array.from(room.match.players.values());
   const anyAlive = players.some((p) => p.status === 'alive');
-  if (!anyAlive) {
-    endMatch(room, 'all_resolved');
+  if (anyAlive) return;
+
+  const escapedPlayers = players.filter((p) => p.status === 'escaped');
+  if (escapedPlayers.length > 0 && room.match.level < MAX_LEVEL) {
+    room.match.transitioning = true;
+    clearMatchTimers(room.match);
+    const nextLevel = room.match.level + 1;
+    const nextCfg = getLevelConfig(nextLevel, room.memoryDepth, room.match.activeModifiers, {
+      customMaxDwellMs: room.customMaxDwellMs,
+      requireKeys: room.requireKeys,
+    });
+
+    broadcastMatchState(room);
+    io.to(`room:${room.code}`).emit('level_cleared', {
+      level: room.match.level,
+      levelName: room.match.levelCfg.name,
+      nextLevel,
+      nextLevelName: nextCfg.name,
+      firstEscapee: room.match.firstEscapeeName,
+      escapedCount: escapedPlayers.length,
+    });
+
+    const delayMs = room.transitionDelayMs ?? 2000;
+    room.match.nextStageTimer = setTimeout(() => {
+      if (!rooms.has(room.code) || !room.match || room.match.ended) return;
+      startLevelStage(room, nextLevel, false);
+    }, delayMs);
+  } else {
+    endMatch(room, escapedPlayers.length > 0 ? 'expedition_victory' : 'all_resolved');
   }
 }
 
-function launchMatch(room) {
-  if (room.match && room.match.timer) {
-    clearInterval(room.match.timer);
+function spawnHazardsForStage(room, type, count, targetAliveBias = true) {
+  const m = room.match;
+  if (!m || m.ended || m.transitioning) return;
+  const { map, levelCfg } = m;
+  const now = Date.now();
+  const warnMs = type === 'sky' ? levelCfg.skyWarnMs : levelCfg.groundWarnMs;
+
+  const aliveList = Array.from(m.players.values()).filter((p) => p.status === 'alive');
+  const existingSet = new Set(m.hazards.map((h) => `${h.x},${h.y}`));
+  const spawned = [];
+
+  for (let i = 0; i < count; i += 1) {
+    let chosen = null;
+    if (targetAliveBias && aliveList.length > 0 && Math.random() < 0.45) {
+      const target = aliveList[Math.floor(Math.random() * aliveList.length)];
+      for (let t = 0; t < 10; t += 1) {
+        const cx = Math.max(0, Math.min(map.width - 1, target.x + Math.floor(Math.random() * 7) - 3));
+        const cy = Math.max(0, Math.min(map.height - 1, target.y + Math.floor(Math.random() * 7) - 3));
+        const tile = map.grid[cy][cx];
+        if (tile !== 1 && tile !== 2 && tile !== 5 && !existingSet.has(`${cx},${cy}`)) {
+          chosen = { x: cx, y: cy };
+          break;
+        }
+      }
+    }
+
+    if (!chosen) {
+      for (let t = 0; t < 20; t += 1) {
+        const cx = Math.floor(Math.random() * map.width);
+        const cy = Math.floor(Math.random() * map.height);
+        const tile = map.grid[cy][cx];
+        if (tile !== 1 && tile !== 2 && tile !== 5 && !existingSet.has(`${cx},${cy}`)) {
+          chosen = { x: cx, y: cy };
+          break;
+        }
+      }
+    }
+
+    if (chosen) {
+      existingSet.add(`${chosen.x},${chosen.y}`);
+      const h = {
+        id: `hz_${crypto.randomBytes(4).toString('hex')}`,
+        type,
+        x: chosen.x,
+        y: chosen.y,
+        spawnedAt: now,
+        impactAt: now + warnMs,
+        warnMs,
+      };
+      m.hazards.push(h);
+      spawned.push(h);
+    }
+  }
+
+  if (spawned.length > 0) {
+    io.to(`room:${room.code}`).emit('hazard_spawned', { hazards: spawned });
+  }
+}
+
+function eliminateOrShieldPlayer(room, player, reasonText, eventName, extraPayload = {}) {
+  const m = room.match;
+  if (!m || player.status !== 'alive') return false;
+
+  if (player.shields > 0) {
+    player.shields -= 1;
+    player.tileEnteredAt = Date.now();
+    io.to(`room:${room.code}`).emit('shield_broken', {
+      userId: player.userId,
+      username: player.username,
+      x: player.x,
+      y: player.y,
+      source: extraPayload.kind || eventName,
+    });
+    return false;
+  }
+
+  player.status = 'ghost';
+  player.streak = 0;
+  player.eliminatedReason = reasonText;
+  io.to(`room:${room.code}`).emit(eventName, {
+    userId: player.userId,
+    username: player.username,
+    avatarId: player.avatarId,
+    x: player.x,
+    y: player.y,
+    ...extraPayload,
+  });
+  return true;
+}
+
+function executePlayerMove(room, player, dir) {
+  const m = room.match;
+  if (!m || m.ended || m.transitioning || player.status !== 'alive') {
+    return { ok: false, error: 'Cannot move right now.' };
+  }
+  const delta = DIRS[dir];
+  if (!delta) return { ok: false, error: 'Invalid direction.' };
+
+  const now = Date.now();
+  const minCooldown = player.isBot ? 260 : 85;
+  if (now - player.lastMoveAt < minCooldown) {
+    return { ok: false, error: 'Move rate limited.' };
+  }
+  player.lastMoveAt = now;
+
+  const oldX = player.x;
+  const oldY = player.y;
+  const nx = oldX + delta.dx;
+  const ny = oldY + delta.dy;
+  const { map, memoryDepth, levelCfg, activeModifiers } = m;
+
+  if (nx < 0 || nx >= map.width || ny < 0 || ny >= map.height || map.grid[ny][nx] === 1) {
+    player.facing = dir;
+    broadcastMatchState(room);
+    return { ok: false, blocked: true };
+  }
+
+  // Crumble old slab when stepping off it
+  if (map.grid[oldY][oldX] === 4) {
+    map.grid[oldY][oldX] = 5;
+    io.to(`room:${room.code}`).emit('tile_collapsed', { x: oldX, y: oldY });
+  }
+
+  player.x = nx;
+  player.y = ny;
+  player.facing = dir;
+  player.tileEnteredAt = now;
+
+  // Stepping into collapsed abyssal chasm
+  if (map.grid[ny][nx] === 5) {
+    const eliminated = eliminateOrShieldPlayer(
+      room,
+      player,
+      'Fell into collapsed chasm!',
+      'player_swallowed',
+      { kind: 'chasm' }
+    );
+    broadcastMatchState(room);
+    if (eliminated) checkStageCompletion(room);
+    return { ok: true, eliminated, swallowed: eliminated };
+  }
+
+  // Check "Never Repeat Yourself" pattern rule
+  const violation = checkMoveViolation(
+    player.actionHistory,
+    dir,
+    memoryDepth,
+    activeModifiers,
+    levelCfg.deepEcho
+  );
+
+  if (violation.violated) {
+    if (player.shields > 0) {
+      player.shields -= 1;
+      player.actionHistory = [dir];
+      io.to(`room:${room.code}`).emit('shield_broken', {
+        userId: player.userId,
+        username: player.username,
+        x: nx,
+        y: ny,
+        source: 'predator',
+      });
+      broadcastMatchState(room);
+      return { ok: true, eliminated: false, shieldSaved: true };
+    }
+
+    player.status = 'ghost';
+    player.streak = 0;
+    player.eliminatedReason = violation.patternLabel;
+
+    io.to(`room:${room.code}`).emit('predator_strike', {
+      userId: player.userId,
+      username: player.username,
+      avatarId: player.avatarId,
+      x: nx,
+      y: ny,
+      dir,
+      reason: violation.reason,
+      patternLabel: violation.patternLabel,
+      historyTail: player.actionHistory.slice(-4),
+    });
+
+    broadcastMatchState(room);
+    checkStageCompletion(room);
+    return { ok: true, eliminated: true, patternLabel: violation.patternLabel };
+  }
+
+  player.actionHistory.push(dir);
+  player.streak += 1;
+  if (player.streak > player.maxStreak) player.maxStreak = player.streak;
+
+  const depthMultiplier = memoryDepth === 2 ? 1.5 : 1;
+  const stepPoints = Math.round((10 + Math.min(player.streak * 2, 30)) * depthMultiplier * levelCfg.scoreMult);
+  player.score += stepPoints;
+
+  // Relay Key Switch activation
+  for (const keyObj of map.keys) {
+    if (!keyObj.activated && keyObj.x === nx && keyObj.y === ny) {
+      keyObj.activated = true;
+      const keyPts = Math.round(120 * levelCfg.scoreMult);
+      player.score += keyPts;
+      io.to(`room:${room.code}`).emit('key_activated', {
+        keyId: keyObj.id,
+        userId: player.userId,
+        username: player.username,
+        points: keyPts,
+        x: nx,
+        y: ny,
+      });
+      if (map.keys.every((k) => k.activated)) {
+        map.portalsUnlocked = true;
+        io.to(`room:${room.code}`).emit('portals_unlocked', { level: m.level });
+      }
+    }
+  }
+
+  // Echo Shard pickup
+  let shardPicked = false;
+  for (const shard of map.shards) {
+    if (!shard.collected && shard.x === nx && shard.y === ny) {
+      shard.collected = true;
+      player.shards += 1;
+      const shardPts = Math.round((activeModifiers.includes('rich_vein') ? 100 : 75) * levelCfg.scoreMult);
+      player.score += shardPts;
+      shardPicked = true;
+      io.to(`room:${room.code}`).emit('shard_collected', {
+        shardId: shard.id,
+        userId: player.userId,
+        username: player.username,
+        points: shardPts,
+        x: nx,
+        y: ny,
+      });
+      break;
+    }
+  }
+
+  // Power-Up pickup
+  for (const pwr of map.powerups) {
+    if (!pwr.collected && pwr.x === nx && pwr.y === ny) {
+      pwr.collected = true;
+      if (pwr.type === 'shield') {
+        player.shields += 1;
+      } else if (pwr.type === 'phase') {
+        player.actionHistory = [];
+      } else if (pwr.type === 'quake') {
+        spawnHazardsForStage(room, 'sky', 3, true);
+      }
+      io.to(`room:${room.code}`).emit('powerup_collected', {
+        powerupId: pwr.id,
+        type: pwr.type,
+        userId: player.userId,
+        username: player.username,
+        x: nx,
+        y: ny,
+      });
+      break;
+    }
+  }
+
+  // Exit Portal check
+  let escaped = false;
+  let portalLockedHint = false;
+  if (map.grid[ny][nx] === 2) {
+    const portalIdx = map.portals.findIndex((p) => p.x === nx && p.y === ny);
+    const portalIsActive =
+      !levelCfg.shiftingPortals || portalIdx === -1 || portalIdx === m.activePortalIndex;
+
+    if (!map.portalsUnlocked) {
+      portalLockedHint = true;
+    } else if (!portalIsActive) {
+      portalLockedHint = true;
+    } else {
+      player.status = 'escaped';
+      m.escapeCount += 1;
+      const remaining = Math.max(0, Math.ceil((m.stageDeadlineAt - now) / 1000));
+      let escapeBonus = 0;
+      if (m.escapeCount === 1) {
+        escapeBonus = Math.round(500 * levelCfg.scoreMult) + remaining * 3;
+        player.firstFinishes += 1;
+        m.firstEscapeeName = player.username;
+      } else if (m.escapeCount === 2) {
+        escapeBonus = Math.round(320 * levelCfg.scoreMult) + remaining * 2;
+      } else if (m.escapeCount === 3) {
+        escapeBonus = Math.round(200 * levelCfg.scoreMult) + remaining;
+      } else {
+        escapeBonus = Math.round(120 * levelCfg.scoreMult) + remaining;
+      }
+      player.score += escapeBonus;
+      escaped = true;
+
+      io.to(`room:${room.code}`).emit('player_escaped', {
+        userId: player.userId,
+        username: player.username,
+        avatarId: player.avatarId,
+        placement: m.escapeCount,
+        bonus: escapeBonus,
+        level: m.level,
+        x: nx,
+        y: ny,
+      });
+
+      // Trigger 15s Hurry-Up Collapse when 1st operative finishes and rivals remain alive
+      const othersAlive = Array.from(m.players.values()).some((p) => p.status === 'alive');
+      if (m.escapeCount === 1 && othersAlive && !m.hurryUpActive && remaining > 15) {
+        m.hurryUpActive = true;
+        m.stageDeadlineAt = now + 15000;
+        io.to(`room:${room.code}`).emit('collapse_countdown', {
+          username: player.username,
+          seconds: 15,
+        });
+      }
+    }
+  }
+
+  broadcastMatchState(room);
+  if (escaped) checkStageCompletion(room);
+  return {
+    ok: true,
+    eliminated: false,
+    shardPicked,
+    escaped,
+    portalLockedHint,
+    score: player.score,
+  };
+}
+
+function stepAiBots(room) {
+  const m = room.match;
+  if (!m || m.ended || m.transitioning) return;
+  const { map, memoryDepth, levelCfg, activeModifiers, hazards } = m;
+  const dangerCells = new Set(
+    hazards.filter((h) => h.impactAt - Date.now() < 850).map((h) => `${h.x},${h.y}`)
+  );
+
+  for (const bot of m.players.values()) {
+    if (!bot.isBot || bot.status !== 'alive') continue;
+
+    // Pick target: nearest unactivated key, else unlocked active portal
+    let target = null;
+    const pendingKeys = map.keys.filter((k) => !k.activated);
+    if (pendingKeys.length > 0) {
+      target = pendingKeys.reduce((best, cur) =>
+        Math.abs(cur.x - bot.x) + Math.abs(cur.y - bot.y) <
+        Math.abs(best.x - bot.x) + Math.abs(best.y - bot.y)
+          ? cur
+          : best
+      );
+    } else if (map.portals.length > 0) {
+      if (levelCfg.shiftingPortals) {
+        target = map.portals[m.activePortalIndex % map.portals.length];
+      } else {
+        target = map.portals.reduce((best, cur) =>
+          Math.abs(cur.x - bot.x) + Math.abs(cur.y - bot.y) <
+          Math.abs(best.x - bot.x) + Math.abs(best.y - bot.y)
+            ? cur
+            : best
+        );
+      }
+    }
+
+    const candidates = [];
+    for (const dir of ['N', 'S', 'E', 'W']) {
+      const nx = bot.x + DIRS[dir].dx;
+      const ny = bot.y + DIRS[dir].dy;
+      if (nx < 0 || nx >= map.width || ny < 0 || ny >= map.height) continue;
+      const tile = map.grid[ny][nx];
+      if (tile === 1 || tile === 5) continue;
+      const viol = checkMoveViolation(
+        bot.actionHistory,
+        dir,
+        memoryDepth,
+        activeModifiers,
+        levelCfg.deepEcho
+      );
+      if (viol.violated) continue;
+
+      const dist = target ? Math.abs(target.x - nx) + Math.abs(target.y - ny) : 0;
+      const hazardPenalty = dangerCells.has(`${nx},${ny}`) ? 40 : 0;
+      const crumblePenalty = tile === 4 ? 2 : 0;
+      candidates.push({ dir, score: dist + hazardPenalty + crumblePenalty + Math.random() * 1.4 });
+    }
+
+    if (candidates.length > 0) {
+      candidates.sort((a, b) => a.score - b.score);
+      executePlayerMove(room, bot, candidates[0].dir);
+    }
+  }
+}
+
+function startLevelStage(room, levelNumber, isFirstStage = true) {
+  if (room.match) {
+    clearMatchTimers(room.match);
   }
   const { active } = computeActiveModifiers(room);
-  const map = generateCavernMap(room.memoryDepth, active);
+  const levelCfg = getLevelConfig(levelNumber, room.memoryDepth, active, {
+    customMaxDwellMs: room.customMaxDwellMs,
+    requireKeys: room.requireKeys,
+  });
+  const map = generateCavernMap(levelCfg, active);
+  const now = Date.now();
+  const spawnGraceMs = levelCfg.maxDwellMs < 1200 ? 150 : 1400;
+
+  const existingPlayers = !isFirstStage && room.match ? room.match.players : null;
   const players = new Map();
   let idx = 0;
 
   for (const member of room.members.values()) {
     const sp = map.spawns[idx % map.spawns.length];
     idx += 1;
+    const prev = existingPlayers ? existingPlayers.get(member.userId) : null;
+
     players.set(member.userId, {
       userId: member.userId,
       username: member.username,
       avatarId: member.avatarId,
+      isBot: Boolean(member.isBot),
       x: sp.x,
       y: sp.y,
       facing: 'E',
       status: 'alive',
-      score: 0,
+      score: prev ? prev.score : 0,
       streak: 0,
-      maxStreak: 0,
-      shards: 0,
+      maxStreak: prev ? prev.maxStreak : 0,
+      shards: prev ? prev.shards : 0,
+      shields: prev ? prev.shields : 0,
+      firstFinishes: prev ? prev.firstFinishes : 0,
       actionHistory: [],
+      tileEnteredAt: now + spawnGraceMs,
       lastMoveAt: 0,
       lastDecoyAt: 0,
       lastPingAt: 0,
+      lastSkyDropAt: 0,
       eliminatedReason: null,
     });
   }
 
+  const prevStartedAt = !isFirstStage && room.match ? room.match.matchStartedAt : now;
+  const hazardGraceMs = levelCfg.maxDwellMs < 1200 ? 60000 : 2200;
+
   room.state = 'match';
   room.match = {
-    startedAt: Date.now(),
-    durationSec: MATCH_DURATION_SEC,
-    memoryDepth: room.memoryDepth,
+    level: levelCfg.level,
+    levelCfg,
+    matchStartedAt: prevStartedAt,
+    stageStartedAt: now,
+    stageDeadlineAt: now + levelCfg.durationSec * 1000,
+    memoryDepth: levelCfg.memoryDepth,
     activeModifiers: active,
+    activePortalIndex: 0,
+    lastPortalShiftAt: now,
+    lastSkyAt: now,
+    lastGroundAt: now,
+    lastBotStepAt: now,
+    lastTimerSecSent: levelCfg.durationSec,
+    hazardGraceUntil: now + hazardGraceMs,
+    hurryUpActive: false,
+    firstEscapeeName: null,
     map,
     players,
+    hazards: [],
     escapeCount: 0,
     ended: false,
-    timer: null,
+    transitioning: false,
+    tickTimer: null,
+    nextStageTimer: null,
   };
 
-  room.match.timer = setInterval(() => {
-    if (!room.match || room.match.ended) return;
-    const elapsed = Math.floor((Date.now() - room.match.startedAt) / 1000);
-    if (elapsed >= room.match.durationSec) {
-      endMatch(room, 'time_expired');
-    } else {
-      io.to(`room:${room.code}`).emit('match_timer', {
-        remainingSec: Math.max(0, room.match.durationSec - elapsed),
-      });
+  room.match.tickTimer = setInterval(() => {
+    const m = room.match;
+    if (!m || m.ended || m.transitioning) return;
+    const tickNow = Date.now();
+    let stateDirty = false;
+
+    // 1. Check Stage Timeout
+    if (tickNow >= m.stageDeadlineAt) {
+      checkStageCompletionOnTimeout(room);
+      return;
     }
-  }, 1000);
+
+    // 2. Resolve maturing Sky & Ground Hazards
+    const matured = [];
+    const remainingHazards = [];
+    for (const h of m.hazards) {
+      if (tickNow >= h.impactAt) matured.push(h);
+      else remainingHazards.push(h);
+    }
+    if (matured.length > 0) {
+      m.hazards = remainingHazards;
+      stateDirty = true;
+      for (const h of matured) {
+        io.to(`room:${room.code}`).emit('hazard_impact', {
+          id: h.id,
+          type: h.type,
+          x: h.x,
+          y: h.y,
+        });
+        for (const p of m.players.values()) {
+          if (p.status === 'alive' && p.x === h.x && p.y === h.y) {
+            eliminateOrShieldPlayer(
+              room,
+              p,
+              h.type === 'sky' ? 'Crushed by sky boulder!' : 'Impaled by ground spikes!',
+              'hazard_hit',
+              { kind: h.type }
+            );
+          }
+        }
+      }
+      checkStageCompletion(room);
+      if (!room.match || room.match.ended || room.match.transitioning) return;
+    }
+
+    // 3. Spawn new Sky & Ground Hazards after stage grace
+    if (tickNow >= m.hazardGraceUntil) {
+      const skyCd = m.hurryUpActive
+        ? Math.max(550, Math.floor(m.levelCfg.skyIntervalMs * 0.55))
+        : m.levelCfg.skyIntervalMs;
+      if (tickNow - m.lastSkyAt >= skyCd) {
+        m.lastSkyAt = tickNow;
+        spawnHazardsForStage(room, 'sky', m.levelCfg.skyBatch, true);
+        stateDirty = true;
+      }
+
+      const groundCd = m.hurryUpActive
+        ? Math.max(650, Math.floor(m.levelCfg.groundIntervalMs * 0.6))
+        : m.levelCfg.groundIntervalMs;
+      if (tickNow - m.lastGroundAt >= groundCd) {
+        m.lastGroundAt = tickNow;
+        spawnHazardsForStage(room, 'ground', m.levelCfg.groundBatch, true);
+        stateDirty = true;
+      }
+    }
+
+    // 4. Stay-Still Sinkhole Swallow Check
+    for (const p of m.players.values()) {
+      if (p.status !== 'alive') continue;
+      if (tickNow - p.tileEnteredAt >= m.levelCfg.maxDwellMs) {
+        const died = eliminateOrShieldPlayer(
+          room,
+          p,
+          'Swallowed for standing still!',
+          'player_swallowed',
+          { kind: 'sinkhole' }
+        );
+        stateDirty = true;
+        if (died) {
+          checkStageCompletion(room);
+          if (!room.match || room.match.ended || room.match.transitioning) return;
+        }
+      }
+    }
+
+    // 5. Shifting Exit Portals (Level 5)
+    if (m.levelCfg.shiftingPortals && m.map.portals.length > 1) {
+      if (tickNow - m.lastPortalShiftAt >= 10000) {
+        m.lastPortalShiftAt = tickNow;
+        m.activePortalIndex = (m.activePortalIndex + 1) % m.map.portals.length;
+        stateDirty = true;
+        io.to(`room:${room.code}`).emit('portal_shifted', {
+          activePortalIndex: m.activePortalIndex,
+        });
+      }
+    }
+
+    // 6. AI Rival Bot Movement
+    if (tickNow - m.lastBotStepAt >= 420) {
+      m.lastBotStepAt = tickNow;
+      stepAiBots(room);
+      if (!room.match || room.match.ended || room.match.transitioning) return;
+    }
+
+    // 7. Broadcast timer/ticks
+    const remSec = Math.max(0, Math.ceil((m.stageDeadlineAt - tickNow) / 1000));
+    if (stateDirty) {
+      broadcastMatchState(room);
+    } else if (remSec !== m.lastTimerSecSent) {
+      m.lastTimerSecSent = remSec;
+      io.to(`room:${room.code}`).emit('match_timer', { remainingSec: remSec });
+    }
+  }, 200);
 
   syncMemberPresenceStatus(room);
   broadcastRoomsList();
   broadcastRoomState(room);
-  io.to(`room:${room.code}`).emit('match_started', serializeMatchState(room));
+  io.to(`room:${room.code}`).emit(
+    isFirstStage ? 'match_started' : 'level_started',
+    serializeMatchState(room)
+  );
+}
+
+function checkStageCompletionOnTimeout(room) {
+  if (!room.match || room.match.ended || room.match.transitioning) return;
+  for (const p of room.match.players.values()) {
+    if (p.status === 'alive') {
+      p.status = 'ghost';
+      p.streak = 0;
+      p.eliminatedReason = 'Cavern collapsed (time expired)';
+    }
+  }
+  checkStageCompletion(room);
+}
+
+function launchMatch(room) {
+  startLevelStage(room, room.startLevel || 1, true);
 }
 
 function leaveRoomForUser(socket, userId) {
@@ -734,7 +1614,6 @@ function leaveRoomForUser(socket, userId) {
     return;
   }
 
-  // Only remove user from room if none of their other sockets remain in this room
   const stillHasSocketInRoom =
     live && Array.from(live.sockets).some((s) => s !== socket && s.data.roomCode === code);
 
@@ -746,7 +1625,7 @@ function leaveRoomForUser(socket, userId) {
         mp.status = 'ghost';
         mp.eliminatedReason = 'disconnected';
       }
-      checkMatchCompletion(room);
+      checkStageCompletion(room);
     }
 
     if (live) {
@@ -754,13 +1633,13 @@ function leaveRoomForUser(socket, userId) {
       live.status = 'In Lobby';
     }
 
-    if (room.members.size === 0) {
-      if (room.match && room.match.timer) clearInterval(room.match.timer);
+    const remainingHumans = Array.from(room.members.values()).filter((m) => !m.isBot);
+    if (remainingHumans.length === 0) {
+      clearMatchTimers(room.match);
       rooms.delete(code);
     } else {
       if (room.hostUserId === userId) {
-        const nextHost = room.members.values().next().value;
-        if (nextHost) room.hostUserId = nextHost.userId;
+        room.hostUserId = remainingHumans[0].userId;
       }
       broadcastRoomState(room);
       if (room.state === 'match') broadcastMatchState(room);
@@ -809,7 +1688,6 @@ io.on('connection', (socket) => {
 
   socket.join('lounge');
 
-  // Send initial state snapshots
   socket.emit('presence_snapshot', getPresencePayload());
   socket.emit('rooms_list', getPublicRoomsList());
   socket.emit('chat_history', { scope: 'lounge', messages: loungeChatHistory.slice(-40) });
@@ -843,6 +1721,7 @@ io.on('connection', (socket) => {
     const rawName = typeof payload.name === 'string' ? payload.name.trim() : '';
     const roomName = (rawName || `${freshUser.username}'s Expedition`).slice(0, 32);
     const memoryDepth = Number(payload.memoryDepth) === 2 ? 2 : 1;
+    const startLevel = Math.max(1, Math.min(MAX_LEVEL, Number(payload.startLevel) || 1));
     const isPrivate = Boolean(payload.isPrivate);
     const code = generateRoomCode();
 
@@ -851,6 +1730,10 @@ io.on('connection', (socket) => {
       name: roomName,
       isPrivate,
       memoryDepth,
+      startLevel,
+      customMaxDwellMs: payload.maxDwellMs ? Number(payload.maxDwellMs) : null,
+      requireKeys: payload.requireKeys === false ? false : true,
+      transitionDelayMs: payload.transitionDelayMs ? Number(payload.transitionDelayMs) : 2000,
       state: 'lobby',
       hostUserId: freshUser.id,
       members: new Map(),
@@ -862,6 +1745,7 @@ io.on('connection', (socket) => {
       userId: freshUser.id,
       username: freshUser.username,
       avatarId: freshUser.avatar_id,
+      isBot: false,
       x: Math.floor(LOBBY_WIDTH / 2),
       y: Math.floor(LOBBY_HEIGHT / 2),
       facing: 'E',
@@ -913,6 +1797,7 @@ io.on('connection', (socket) => {
         userId: freshUser.id,
         username: freshUser.username,
         avatarId: freshUser.avatar_id,
+        isBot: false,
         x: Math.max(1, Math.min(LOBBY_WIDTH - 2, 3 + (slot % 9))),
         y: Math.max(1, Math.min(LOBBY_HEIGHT - 2, 2 + Math.floor(slot / 3))),
         facing: 'E',
@@ -927,6 +1812,7 @@ io.on('connection', (socket) => {
         userId: freshUser.id,
         username: freshUser.username,
         avatarId: freshUser.avatar_id,
+        isBot: false,
         x: Math.floor(room.match.map.width / 2),
         y: Math.floor(room.match.map.height / 2),
         facing: 'E',
@@ -935,10 +1821,14 @@ io.on('connection', (socket) => {
         streak: 0,
         maxStreak: 0,
         shards: 0,
+        shields: 0,
+        firstFinishes: 0,
         actionHistory: [],
+        tileEnteredAt: Date.now(),
         lastMoveAt: 0,
         lastDecoyAt: 0,
         lastPingAt: 0,
+        lastSkyDropAt: 0,
         eliminatedReason: 'late_spectator',
       });
     }
@@ -976,12 +1866,75 @@ io.on('connection', (socket) => {
     if (payload.memoryDepth !== undefined) {
       room.memoryDepth = Number(payload.memoryDepth) === 2 ? 2 : 1;
     }
+    if (payload.startLevel !== undefined) {
+      room.startLevel = Math.max(1, Math.min(MAX_LEVEL, Number(payload.startLevel) || 1));
+    }
     if (payload.isPrivate !== undefined) {
       room.isPrivate = Boolean(payload.isPrivate);
     }
     broadcastRoomsList();
     broadcastRoomState(room);
     respond({ ok: true, room: serializeRoomState(room) });
+  });
+
+  socket.on('add_bot', (_payload = {}, ack) => {
+    const respond = typeof ack === 'function' ? ack : () => {};
+    const room = rooms.get(socket.data.roomCode);
+    if (!room || room.hostUserId !== user.id || room.state !== 'lobby') {
+      respond({ ok: false, error: 'Only the host can add rival bots in the lobby.' });
+      return;
+    }
+    const existingBots = Array.from(room.members.values()).filter((m) => m.isBot);
+    if (existingBots.length >= BOT_PROFILES.length || room.members.size >= 10) {
+      respond({ ok: false, error: 'Maximum rival bots reached.' });
+      return;
+    }
+    const nextBot = BOT_PROFILES.find((bp) => !room.members.has(bp.userId));
+    if (!nextBot) {
+      respond({ ok: false, error: 'No more bot profiles available.' });
+      return;
+    }
+    const slot = room.members.size;
+    room.members.set(nextBot.userId, {
+      userId: nextBot.userId,
+      username: nextBot.username,
+      avatarId: nextBot.avatarId,
+      isBot: true,
+      x: Math.max(1, Math.min(LOBBY_WIDTH - 2, 2 + (slot % 10))),
+      y: Math.max(1, Math.min(LOBBY_HEIGHT - 2, 2 + Math.floor(slot / 3))),
+      facing: 'W',
+      emote: null,
+      emoteAt: 0,
+      votes: new Set(),
+    });
+    const serialized = serializeRoomState(room);
+    broadcastRoomsList();
+    broadcastRoomState(room);
+    respond({ ok: true, room: serialized });
+  });
+
+  socket.on('remove_bot', (payload = {}, ack) => {
+    const respond = typeof ack === 'function' ? ack : () => {};
+    const room = rooms.get(socket.data.roomCode);
+    if (!room || room.hostUserId !== user.id || room.state !== 'lobby') {
+      respond({ ok: false, error: 'Only the host can remove rival bots in the lobby.' });
+      return;
+    }
+    const botId = payload.botId
+      ? Number(payload.botId)
+      : (() => {
+          const bots = Array.from(room.members.values()).filter((m) => m.isBot);
+          return bots.length > 0 ? bots[bots.length - 1].userId : null;
+        })();
+    if (botId === null || !room.members.has(botId)) {
+      respond({ ok: false, error: 'No rival bots to remove.' });
+      return;
+    }
+    room.members.delete(botId);
+    const serialized = serializeRoomState(room);
+    broadcastRoomsList();
+    broadcastRoomState(room);
+    respond({ ok: true, room: serialized });
   });
 
   socket.on('send_invite', (payload = {}, ack) => {
@@ -1118,10 +2071,7 @@ io.on('connection', (socket) => {
       respond({ ok: false, error: 'Only the host can return the squad to the lobby.' });
       return;
     }
-    if (room.match && room.match.timer) {
-      clearInterval(room.match.timer);
-      room.match.timer = null;
-    }
+    clearMatchTimers(room.match);
     room.match = null;
     room.state = 'lobby';
     syncMemberPresenceStatus(room);
@@ -1134,7 +2084,7 @@ io.on('connection', (socket) => {
   socket.on('player_move', (payload = {}, ack) => {
     const respond = typeof ack === 'function' ? ack : () => {};
     const room = rooms.get(socket.data.roomCode);
-    if (!room || room.state !== 'match' || !room.match || room.match.ended) {
+    if (!room || room.state !== 'match' || !room.match || room.match.ended || room.match.transitioning) {
       respond({ ok: false, error: 'No active match.' });
       return;
     }
@@ -1145,118 +2095,15 @@ io.on('connection', (socket) => {
     }
 
     const dir = String(payload.dir || '').toUpperCase();
-    const delta = DIRS[dir];
-    if (!delta) {
-      respond({ ok: false, error: 'Invalid direction.' });
-      return;
-    }
-
-    const now = Date.now();
-    if (now - player.lastMoveAt < 85) {
-      respond({ ok: false, error: 'Move rate limited.' });
-      return;
-    }
-    player.lastMoveAt = now;
-
-    const nx = player.x + delta.dx;
-    const ny = player.y + delta.dy;
-    const { map, memoryDepth, activeModifiers } = room.match;
-    if (nx < 0 || nx >= map.width || ny < 0 || ny >= map.height || map.grid[ny][nx] === 1) {
-      player.facing = dir;
-      broadcastMatchState(room);
-      respond({ ok: false, blocked: true });
-      return;
-    }
-
-    const violation = checkMoveViolation(
-      player.actionHistory,
-      dir,
-      memoryDepth,
-      activeModifiers
-    );
-
-    player.x = nx;
-    player.y = ny;
-    player.facing = dir;
-
-    if (violation.violated) {
-      player.status = 'ghost';
-      player.streak = 0;
-      player.eliminatedReason = violation.patternLabel;
-
-      io.to(`room:${room.code}`).emit('predator_strike', {
-        userId: player.userId,
-        username: player.username,
-        avatarId: player.avatarId,
-        x: nx,
-        y: ny,
-        dir,
-        reason: violation.reason,
-        patternLabel: violation.patternLabel,
-        historyTail: player.actionHistory.slice(-4),
-      });
-
-      broadcastMatchState(room);
-      checkMatchCompletion(room);
-      respond({ ok: true, eliminated: true, patternLabel: violation.patternLabel });
-      return;
-    }
-
-    player.actionHistory.push(dir);
-    player.streak += 1;
-    if (player.streak > player.maxStreak) player.maxStreak = player.streak;
-
-    const depthMultiplier = memoryDepth === 2 ? 1.5 : 1;
-    const stepPoints = Math.round((10 + Math.min(player.streak * 2, 30)) * depthMultiplier);
-    player.score += stepPoints;
-
-    // Echo Shard pickup
-    let shardPicked = false;
-    for (const shard of map.shards) {
-      if (!shard.collected && shard.x === nx && shard.y === ny) {
-        shard.collected = true;
-        player.shards += 1;
-        const shardPts = activeModifiers.includes('rich_vein') ? 100 : 75;
-        player.score += shardPts;
-        shardPicked = true;
-        io.to(`room:${room.code}`).emit('shard_collected', {
-          shardId: shard.id,
-          userId: player.userId,
-          username: player.username,
-          points: shardPts,
-          x: nx,
-          y: ny,
-        });
-        break;
-      }
-    }
-
-    // Exit Portal escape
-    let escaped = false;
-    if (map.grid[ny][nx] === 2) {
-      player.status = 'escaped';
-      room.match.escapeCount += 1;
-      const elapsed = Math.floor((Date.now() - room.match.startedAt) / 1000);
-      const remaining = Math.max(0, room.match.durationSec - elapsed);
-      const placementBonus = room.match.escapeCount === 1 ? 250 : 175;
-      const escapeTotal = placementBonus + remaining;
-      player.score += escapeTotal;
-      escaped = true;
-
-      io.to(`room:${room.code}`).emit('player_escaped', {
-        userId: player.userId,
-        username: player.username,
-        avatarId: player.avatarId,
-        placement: room.match.escapeCount,
-        bonus: escapeTotal,
-        x: nx,
-        y: ny,
+    const res = executePlayerMove(room, player, dir);
+    if (res.portalLockedHint) {
+      socket.emit('portal_locked_hint', {
+        message: !room.match.map.portalsUnlocked
+          ? 'Activate all Relay Key Switches to unseal Exit Portals!'
+          : 'This portal shifted dormant — sprint to the glowing Exit Portal!',
       });
     }
-
-    broadcastMatchState(room);
-    if (escaped) checkMatchCompletion(room);
-    respond({ ok: true, eliminated: false, shardPicked, escaped, score: player.score });
+    respond(res);
   });
 
   socket.on('spectator_decoy', (payload = {}, ack) => {
@@ -1288,6 +2135,48 @@ io.on('connection', (socket) => {
       createdAt: now,
     });
     respond({ ok: true });
+  });
+
+  socket.on('spectator_sky_drop', (payload = {}, ack) => {
+    const respond = typeof ack === 'function' ? ack : () => {};
+    const room = rooms.get(socket.data.roomCode);
+    if (!room || room.state !== 'match' || !room.match || room.match.ended || room.match.transitioning) {
+      respond({ ok: false, error: 'Match not active.' });
+      return;
+    }
+    const player = room.match.players.get(user.id);
+    if (!player || player.status !== 'ghost') {
+      respond({ ok: false, error: 'Only eliminated ghosts can drop sky boulders.' });
+      return;
+    }
+    const now = Date.now();
+    if (now - player.lastSkyDropAt < 5500) {
+      respond({ ok: false, error: 'Sky boulder recharging (5.5s cooldown).' });
+      return;
+    }
+    const x = Math.max(0, Math.min(room.match.map.width - 1, Number(payload.x) || 0));
+    const y = Math.max(0, Math.min(room.match.map.height - 1, Number(payload.y) || 0));
+    const tile = room.match.map.grid[y][x];
+    if (tile === 1 || tile === 2) {
+      respond({ ok: false, error: 'Cannot drop boulders onto pillars or portals.' });
+      return;
+    }
+    player.lastSkyDropAt = now;
+
+    const hazard = {
+      id: `hz_ghost_${crypto.randomBytes(4).toString('hex')}`,
+      type: 'sky',
+      x,
+      y,
+      byUsername: player.username,
+      spawnedAt: now,
+      impactAt: now + 1300,
+      warnMs: 1300,
+    };
+    room.match.hazards.push(hazard);
+    io.to(`room:${room.code}`).emit('hazard_spawned', { hazards: [hazard] });
+    broadcastMatchState(room);
+    respond({ ok: true, hazard });
   });
 
   socket.on('spectator_ping', (payload = {}, ack) => {
@@ -1340,7 +2229,6 @@ io.on('connection', (socket) => {
     const room = socket.data.roomCode ? rooms.get(socket.data.roomCode) : null;
     const sender = db.getUserById(user.id) || user;
 
-    // Resolve @mentions against registered coworkers (and @here)
     const allUsers = db.listAllUsers();
     const userByLower = new Map(allUsers.map((u) => [u.username.toLowerCase(), u]));
     const mentionIds = new Set();
@@ -1352,8 +2240,10 @@ io.on('connection', (socket) => {
       const handle = match[1].toLowerCase();
       if (handle === 'here' && room) {
         for (const m of room.members.values()) {
-          mentionIds.add(m.userId);
-          mentionNames.add(m.username);
+          if (!m.isBot) {
+            mentionIds.add(m.userId);
+            mentionNames.add(m.username);
+          }
         }
       } else if (userByLower.has(handle)) {
         const target = userByLower.get(handle);
@@ -1452,4 +2342,5 @@ module.exports = {
   checkMoveViolation,
   generateCavernMap,
   isMapSolvable,
+  getLevelConfig,
 };

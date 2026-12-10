@@ -1,4 +1,4 @@
-import { AVATARS, getAvatar, renderAvatarSVG, drawAvatarToken } from './avatars.js';
+import { AVATARS, renderAvatarSVG, drawAvatarToken } from './avatars.js';
 import { soundEngine } from './sound.js';
 
 const TOKEN_STORAGE_KEY = 'echoes_auth_token';
@@ -12,6 +12,14 @@ const DIRS = {
 
 const MODIFIER_ORDER = ['darkout', 'seismic_flux', 'rich_vein', 'deep_echo'];
 
+const LEVEL_HINTS = {
+  1: 'Lv 1 Upper Shaft: 1 relay key, sky boulders, ground spikes & 4.2s sinkhole limit.',
+  2: 'Lv 2 Fractured Caverns: 2 relay keys, crumbling slabs & faster hazards (3.5s sinkhole).',
+  3: 'Lv 3 Echoing Labyrinth: Auto 2-Step memory, 3 relay keys & denser storms (2.95s sinkhole).',
+  4: 'Lv 4 Tectonic Maw: Auto 2-Step + Deep Echo transitions & heavy bombardment (2.45s sinkhole).',
+  5: 'Lv 5 Abyssal Core: 4 relay keys, shifting portals, Deep Echo & 3x score multiplier!',
+};
+
 const state = {
   token: (() => {
     try {
@@ -23,7 +31,7 @@ const state = {
   user: null,
   socket: null,
   connected: false,
-  authMode: 'signin', // 'signin' | 'register'
+  authMode: 'signin',
   selectedAuthAvatar: 'warden',
   pendingRoomCode: new URLSearchParams(window.location.search).get('room')
     ? String(new URLSearchParams(window.location.search).get('room')).trim().toUpperCase()
@@ -32,11 +40,13 @@ const state = {
   isManualIdle: false,
   createVisibilityPrivate: false,
   createMemoryDepth: 1,
+  createStartLevel: 1,
 
   presence: { online: [], offline: [] },
   publicRooms: [],
   room: null,
   match: null,
+  matchSyncedAt: performance.now(),
 
   loungeChat: [],
   roomChat: [],
@@ -48,14 +58,22 @@ const state = {
   mentionSelectedIndex: 0,
   mentionTokenStart: -1,
 
-  // Visual effects for Canvas
+  ghostClickMode: 'decoy', // 'decoy' | 'sky'
+  isFullscreen: false,
+
+  // Visual effects & smooth humanoid locomotion
   shakePower: 0,
-  eruptions: [], // { x, y, bornAt, username }
+  eruptions: [], // { x, y, bornAt }
+  swallowEffects: [], // { x, y, bornAt }
+  impactEffects: [], // { x, y, type, bornAt }
   decoyEffects: [], // { x, y, bornAt }
   pingEffects: [], // { x, y, label, byUsername, bornAt }
   dustMotes: [], // { x, y, vx, vy, alpha, color, size }
+  playerAnim: new Map(), // key -> { visX, visY, walkPhase, movingUntil }
   ghostTargetTile: { x: 9, y: 6 },
   lastHeartbeatAt: 0,
+  lastSinkholeAudioAt: 0,
+  transitionTimer: null,
 };
 
 // ---------------------------------------------------------------------------
@@ -89,26 +107,39 @@ const el = {
   depth1Btn: document.getElementById('room-depth-1'),
   depth2Btn: document.getElementById('room-depth-2'),
   depthHint: document.getElementById('depth-hint'),
+  roomLevelGroup: document.getElementById('room-level-group'),
+  levelHint: document.getElementById('level-hint'),
   publicRoomsList: document.getElementById('public-rooms-list'),
   btnRefreshRooms: document.getElementById('btn-refresh-rooms'),
 
   arenaRoomName: document.getElementById('arena-room-name'),
   arenaRoomCode: document.getElementById('arena-room-code'),
+  arenaLevelBadge: document.getElementById('arena-level-badge'),
   arenaDepthBadge: document.getElementById('arena-depth-badge'),
   arenaVisibilityBadge: document.getElementById('arena-visibility-badge'),
+  btnAddBot: document.getElementById('btn-add-bot'),
+  btnRemoveBot: document.getElementById('btn-remove-bot'),
   btnCopyLink: document.getElementById('btn-copy-link'),
+  btnFullscreen: document.getElementById('btn-fullscreen'),
+  btnStageFullscreen: document.getElementById('btn-stage-fullscreen'),
   btnStartMatch: document.getElementById('btn-start-match'),
   btnReturnLobby: document.getElementById('btn-return-lobby'),
   btnLeaveRoom: document.getElementById('btn-leave-room'),
 
   hudPhase: document.getElementById('hud-phase'),
+  hudKeys: document.getElementById('hud-keys'),
+  hudDwellBar: document.getElementById('hud-dwell-bar'),
   matchTimer: document.getElementById('match-timer'),
   playerStatusBadge: document.getElementById('player-status-badge'),
   playerStreak: document.getElementById('player-streak'),
   moveHistoryTrail: document.getElementById('move-history-trail'),
 
+  canvasStage: document.getElementById('canvas-stage'),
   canvas: document.getElementById('game-canvas'),
   dpadOverlay: document.getElementById('dpad-overlay'),
+  levelTransitionBanner: document.getElementById('level-transition-banner'),
+  transitionTitle: document.getElementById('transition-title'),
+  transitionSubtext: document.getElementById('transition-subtext'),
   matchResultsBanner: document.getElementById('match-results-banner'),
   resultsHeadline: document.getElementById('results-headline'),
   resultsSubtext: document.getElementById('results-subtext'),
@@ -119,6 +150,8 @@ const el = {
   emoteButtons: document.getElementById('emote-buttons'),
   modifierVotesGrid: document.getElementById('modifier-votes-grid'),
   ghostControls: document.getElementById('ghost-controls'),
+  btnGhostModeDecoy: document.getElementById('btn-ghost-mode-decoy'),
+  btnGhostModeSky: document.getElementById('btn-ghost-mode-sky'),
 
   tabRoomScores: document.getElementById('tab-room-scores'),
   tabOfficeLeaderboard: document.getElementById('tab-office-leaderboard'),
@@ -271,15 +304,80 @@ function showToast({ title, body, variant = 'default', durationMs = 5500, action
   }
 }
 
+function showTransitionBanner(title, subtext, durationMs = 3000) {
+  if (state.transitionTimer) {
+    clearTimeout(state.transitionTimer);
+    state.transitionTimer = null;
+  }
+  el.transitionTitle.textContent = title;
+  el.transitionSubtext.textContent = subtext;
+  el.levelTransitionBanner.hidden = false;
+  if (durationMs > 0) {
+    state.transitionTimer = setTimeout(() => {
+      el.levelTransitionBanner.hidden = true;
+    }, durationMs);
+  }
+}
+
 function crownSvgMarkup() {
   return `<svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-label="#1 Leader"><path d="M2 12.5L1 5l4 3 3-5 3 5 4-3-1 7.5H2zm0 1.5h12v1.2H2V14z"/></svg>`;
+}
+
+// ---------------------------------------------------------------------------
+// Dynamic High-DPI Canvas & Fullscreen Arena Controller
+// ---------------------------------------------------------------------------
+
+function syncCanvasResolution() {
+  const cw = el.canvasStage.clientWidth;
+  const ch = el.canvasStage.clientHeight;
+  if (!cw || !ch) return;
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const nextW = Math.max(320, Math.floor(cw * dpr));
+  const nextH = Math.max(220, Math.floor(ch * dpr));
+  if (el.canvas.width !== nextW || el.canvas.height !== nextH) {
+    el.canvas.width = nextW;
+    el.canvas.height = nextH;
+  }
+}
+
+function applyFullscreenUIState(isFull) {
+  state.isFullscreen = Boolean(isFull);
+  document.body.classList.toggle('is-game-fullscreen', state.isFullscreen);
+  el.btnFullscreen.textContent = state.isFullscreen ? '✕ Exit Full Screen' : '⛶ Full Screen';
+  el.btnStageFullscreen.textContent = state.isFullscreen ? '✕ Exit Full Screen' : '⛶ Expand';
+  requestAnimationFrame(syncCanvasResolution);
+}
+
+async function toggleGameFullscreen(forceState) {
+  if (!state.room) return;
+  const targetFull = typeof forceState === 'boolean' ? forceState : !state.isFullscreen;
+
+  if (targetFull) {
+    applyFullscreenUIState(true);
+    if (el.roomArenaView.requestFullscreen && !document.fullscreenElement) {
+      try {
+        await el.roomArenaView.requestFullscreen();
+      } catch {
+        // Fallback CSS fullscreen already active
+      }
+    }
+  } else {
+    if (document.fullscreenElement) {
+      try {
+        await document.exitFullscreen();
+      } catch {
+        // ignore
+      }
+    }
+    applyFullscreenUIState(false);
+  }
 }
 
 // ---------------------------------------------------------------------------
 // Move Risk Check (mirrors authoritative server rule for Canvas hidden clues)
 // ---------------------------------------------------------------------------
 
-function checkLocalMoveRisk(history, dir, memoryDepth, activeModifiers = []) {
+function checkLocalMoveRisk(history, dir, memoryDepth, activeModifiers = [], forceDeepEcho = false) {
   const len = history.length;
   if (len >= 1 && history[len - 1] === dir) return true;
   if (memoryDepth >= 2 && len >= 3) {
@@ -287,7 +385,7 @@ function checkLocalMoveRisk(history, dir, memoryDepth, activeModifiers = []) {
       return true;
     }
   }
-  if (activeModifiers.includes('deep_echo') && len >= 2) {
+  if ((forceDeepEcho || activeModifiers.includes('deep_echo')) && len >= 2) {
     const prev = history[len - 1];
     const transition = `${prev}>${dir}`;
     const startIdx = Math.max(0, len - 5);
@@ -379,6 +477,7 @@ async function handleAuthSubmit(event) {
 }
 
 async function handleSignOut() {
+  if (state.isFullscreen) await toggleGameFullscreen(false);
   try {
     await apiFetch('/api/auth/logout', { method: 'POST' });
   } catch {
@@ -410,6 +509,27 @@ function updateConnectionPill(isOnline) {
   el.connectionPill.className = `status-pill ${
     isOnline ? 'status-pill--online' : 'status-pill--offline'
   }`;
+}
+
+function syncPlayerAnimTargets(entities, keyPrefix) {
+  const now = performance.now();
+  for (const ent of entities) {
+    const key = `${keyPrefix}:${ent.userId}`;
+    const existing = state.playerAnim.get(key);
+    if (!existing) {
+      state.playerAnim.set(key, {
+        visX: ent.x,
+        visY: ent.y,
+        walkPhase: 0,
+        movingUntil: 0,
+      });
+    } else if (existing.lastGridX !== ent.x || existing.lastGridY !== ent.y) {
+      existing.movingUntil = now + 180;
+    }
+    const rec = state.playerAnim.get(key);
+    rec.lastGridX = ent.x;
+    rec.lastGridY = ent.y;
+  }
 }
 
 function connectRealtimeSocket() {
@@ -467,6 +587,9 @@ function connectRealtimeSocket() {
 
   sock.on('room_state', (room) => {
     state.room = room;
+    if (room && Array.isArray(room.members)) {
+      syncPlayerAnimTargets(room.members, 'lobby');
+    }
     if (room && Array.isArray(room.chatHistory)) {
       state.roomChat = room.chatHistory;
     }
@@ -475,23 +598,41 @@ function connectRealtimeSocket() {
     renderLobbyControls();
     renderScoreboard();
     renderChatFeed();
+    requestAnimationFrame(syncCanvasResolution);
   });
 
-  sock.on('match_started', (matchState) => {
+  const handleStageStart = (matchState, isAdvance) => {
     state.match = matchState;
+    state.matchSyncedAt = performance.now();
     state.eruptions = [];
+    state.swallowEffects = [];
+    state.impactEffects = [];
     state.decoyEffects = [];
     state.pingEffects = [];
     el.matchResultsBanner.hidden = true;
-    soundEngine.playMatchStart();
+    el.levelTransitionBanner.hidden = true;
+    if (matchState && Array.isArray(matchState.players)) {
+      syncPlayerAnimTargets(matchState.players, 'match');
+    }
+    if (isAdvance) soundEngine.playLevelAdvance();
+    else soundEngine.playMatchStart();
+
     renderStageVisibility();
     renderArenaHeader();
     renderMatchHud();
     renderScoreboard();
-  });
+    requestAnimationFrame(syncCanvasResolution);
+  };
+
+  sock.on('match_started', (matchState) => handleStageStart(matchState, false));
+  sock.on('level_started', (matchState) => handleStageStart(matchState, true));
 
   sock.on('match_state', (matchState) => {
     state.match = matchState;
+    state.matchSyncedAt = performance.now();
+    if (matchState && Array.isArray(matchState.players)) {
+      syncPlayerAnimTargets(matchState.players, 'match');
+    }
     renderMatchHud();
     renderScoreboard();
     renderStageVisibility();
@@ -505,14 +646,144 @@ function connectRealtimeSocket() {
     }
   });
 
-  sock.on('predator_strike', (ev) => {
-    state.shakePower = 18;
-    state.eruptions.push({
+  sock.on('hazard_spawned', ({ hazards }) => {
+    if (Array.isArray(hazards) && hazards.some((h) => h.type === 'sky')) {
+      soundEngine.playSkyWhistle();
+    }
+  });
+
+  sock.on('hazard_impact', (ev) => {
+    state.impactEffects.push({
       x: ev.x,
       y: ev.y,
-      username: ev.username,
+      type: ev.type,
       bornAt: performance.now(),
     });
+    if (ev.type === 'sky') {
+      spawnBurstParticles(ev.x, ev.y, '#94a3b8', 12);
+      soundEngine.playRockCrash();
+    } else {
+      spawnBurstParticles(ev.x, ev.y, '#f97316', 12);
+      soundEngine.playGroundSpike();
+    }
+  });
+
+  sock.on('hazard_hit', (ev) => {
+    state.shakePower = 16;
+    state.eruptions.push({ x: ev.x, y: ev.y, bornAt: performance.now() });
+    spawnBurstParticles(ev.x, ev.y, '#ef4444', 20);
+    const isMe = state.user && ev.userId === state.user.id;
+    const msg =
+      ev.kind === 'sky'
+        ? `${ev.username} was crushed by a falling sky boulder!`
+        : `${ev.username} was impaled by subterranean ground spikes!`;
+    appendSystemChat(`HAZARD STRIKE: ${msg}`);
+    showToast({
+      title: isMe ? 'Eliminated by Cavern Hazard!' : `${ev.username} Struck!`,
+      body: ev.kind === 'sky' ? 'Crushed from above.' : 'Impaled from below.',
+      variant: 'danger',
+      durationMs: 3600,
+    });
+  });
+
+  sock.on('player_swallowed', (ev) => {
+    state.shakePower = 18;
+    state.swallowEffects.push({ x: ev.x, y: ev.y, bornAt: performance.now() });
+    spawnBurstParticles(ev.x, ev.y, '#ef4444', 20);
+    soundEngine.playSwallowed();
+    const isMe = state.user && ev.userId === state.user.id;
+    const reason = ev.kind === 'chasm' ? 'fell into a collapsed chasm!' : 'stood still too long and was swallowed!';
+    appendSystemChat(`SWALLOWED: ${ev.username} ${reason}`);
+    showToast({
+      title: isMe ? 'Swallowed Whole!' : `${ev.username} Swallowed!`,
+      body: ev.kind === 'chasm' ? 'Stepped into an open abyss.' : 'Keep moving! Sinkholes open under stationary feet.',
+      variant: 'danger',
+      durationMs: 4000,
+    });
+  });
+
+  sock.on('shield_broken', (ev) => {
+    spawnBurstParticles(ev.x, ev.y, '#38bdf8', 16);
+    soundEngine.playShieldBreak();
+    if (state.user && ev.userId === state.user.id) {
+      showToast({
+        title: 'Aegis Shield Absorbed Lethal Hit!',
+        body: 'Keep moving — your barrier is now depleted.',
+        durationMs: 3000,
+      });
+    }
+  });
+
+  sock.on('tile_collapsed', (ev) => {
+    spawnBurstParticles(ev.x, ev.y, '#d97706', 8);
+  });
+
+  sock.on('key_activated', (ev) => {
+    spawnBurstParticles(ev.x, ev.y, '#14b8a6', 16);
+    soundEngine.playKeyUnlock();
+    appendSystemChat(`RELAY KEY: ${ev.username} activated a portal key (+${ev.points} pts)!`);
+  });
+
+  sock.on('portals_unlocked', () => {
+    soundEngine.playPortalsUnsealed();
+    if (state.match && state.match.portals) {
+      for (const p of state.match.portals) {
+        spawnBurstParticles(p.x, p.y, '#f59e0b', 16);
+      }
+    }
+    showTransitionBanner('PORTALS UNSEALED!', 'First operative to escape claims the 1st-Place Bounty!', 3000);
+    appendSystemChat('EXIT PORTALS UNSEALED — Race to the glowing portals!');
+  });
+
+  sock.on('portal_shifted', () => {
+    showToast({
+      title: 'Abyssal Portal Shifted!',
+      body: 'Only the pulsing bright portal is currently active.',
+      durationMs: 2600,
+    });
+  });
+
+  sock.on('portal_locked_hint', ({ message }) => {
+    showToast({
+      title: 'Portal Sealed',
+      body: message,
+      variant: 'danger',
+      durationMs: 2600,
+    });
+  });
+
+  sock.on('powerup_collected', (ev) => {
+    const colorMap = { shield: '#38bdf8', phase: '#fbbf24', quake: '#ef4444' };
+    spawnBurstParticles(ev.x, ev.y, colorMap[ev.type] || '#14b8a6', 15);
+    soundEngine.playShardPickup();
+    const labelMap = {
+      shield: 'Aegis Hardhat (+1 Shield)',
+      phase: 'Phase Boots (Move Memory Cleared!)',
+      quake: 'Seismic Quake (Sky Boulders Dropped on Rivals!)',
+    };
+    appendSystemChat(`POWER-UP: ${ev.username} grabbed ${labelMap[ev.type] || ev.type}!`);
+  });
+
+  sock.on('collapse_countdown', ({ username, seconds }) => {
+    showTransitionBanner(
+      `HURRY UP! ${username} ESCAPED 1ST!`,
+      `${seconds}s remaining before this sector collapses!`,
+      4200
+    );
+  });
+
+  sock.on('level_cleared', ({ level, nextLevel, nextLevelName, firstEscapee }) => {
+    soundEngine.playLevelAdvance();
+    showTransitionBanner(
+      `LEVEL ${level} CLEARED!`,
+      `${firstEscapee ? `${firstEscapee} led the escape! ` : ''}Descending to Lv ${nextLevel}: ${nextLevelName}...`,
+      3200
+    );
+  });
+
+  sock.on('predator_strike', (ev) => {
+    state.shakePower = 18;
+    state.eruptions.push({ x: ev.x, y: ev.y, bornAt: performance.now() });
     spawnBurstParticles(ev.x, ev.y, '#ef4444', 22);
     soundEngine.playPredatorStrike();
 
@@ -541,16 +812,12 @@ function connectRealtimeSocket() {
       soundEngine.playPortalEscape();
     }
     appendSystemChat(
-      `PORTAL ESCAPE: ${ev.username} exited (#${ev.placement}, +${ev.bonus} pts)!`
+      `PORTAL ESCAPE: ${ev.username} finished #${ev.placement} on Lv ${ev.level} (+${ev.bonus} pts)!`
     );
   });
 
   sock.on('decoy_vibration', (ev) => {
-    state.decoyEffects.push({
-      x: ev.x,
-      y: ev.y,
-      bornAt: performance.now(),
-    });
+    state.decoyEffects.push({ x: ev.x, y: ev.y, bornAt: performance.now() });
     soundEngine.playDecoyTremor();
   });
 
@@ -571,9 +838,10 @@ function connectRealtimeSocket() {
     }
   });
 
-  sock.on('match_ended', ({ reason, outcome }) => {
+  sock.on('match_ended', ({ reason, levelReached, outcome }) => {
     if (state.match) state.match.ended = true;
-    renderMatchResults(reason, outcome);
+    el.levelTransitionBanner.hidden = true;
+    renderMatchResults(reason, levelReached, outcome);
     renderArenaHeader();
     refreshMyProfile();
   });
@@ -582,11 +850,16 @@ function connectRealtimeSocket() {
     state.match = null;
     state.room = room;
     el.matchResultsBanner.hidden = true;
+    el.levelTransitionBanner.hidden = true;
+    if (room && Array.isArray(room.members)) {
+      syncPlayerAnimTargets(room.members, 'lobby');
+    }
     renderStageVisibility();
     renderArenaHeader();
     renderLobbyControls();
     renderMatchHud();
     renderScoreboard();
+    requestAnimationFrame(syncCanvasResolution);
   });
 
   sock.on('room_invite', (invite) => {
@@ -761,6 +1034,7 @@ function renderPublicRooms() {
         <span class="public-room-title">${escapeHtml(r.name)}</span>
         <span class="public-room-meta">
           <span class="code-pill">${escapeHtml(r.code)}</span>
+          <span>Lv ${r.startLevel || 1}</span>
           <span>${r.memoryDepth}-Step</span>
           <span>${r.playerCount}/${r.maxPlayers} Operatives</span>
           <span>${r.state === 'match' ? 'In Match' : 'Lobby'}</span>
@@ -791,6 +1065,7 @@ function joinRoomByCode(code) {
     }
     state.room = res.room;
     state.match = res.match || null;
+    state.matchSyncedAt = performance.now();
     state.roomChat = (res.room && res.room.chatHistory) || [];
     el.matchResultsBanner.hidden = true;
     renderStageVisibility();
@@ -800,6 +1075,7 @@ function joinRoomByCode(code) {
     renderScoreboard();
     renderChatFeed();
     renderPresence();
+    requestAnimationFrame(syncCanvasResolution);
   });
 }
 
@@ -827,12 +1103,22 @@ function renderArenaHeader() {
   if (!state.room) return;
   el.arenaRoomName.textContent = state.room.name;
   el.arenaRoomCode.textContent = state.room.code;
-  el.arenaDepthBadge.textContent = `${state.room.memoryDepth}-Step Memory`;
+
+  const inMatch = state.room.state === 'match' && state.match;
+  const activeLevel = inMatch ? state.match.level : state.room.startLevel || 1;
+  const levelLabel = inMatch ? `Lv ${activeLevel}/${state.match.maxLevel} · ${state.match.levelName}` : `Start Lv ${activeLevel}/5`;
+  el.arenaLevelBadge.textContent = levelLabel;
+
+  const activeDepth = inMatch ? state.match.memoryDepth : state.room.memoryDepth;
+  const deepEchoActive = inMatch && state.match.deepEcho;
+  el.arenaDepthBadge.textContent = `${activeDepth}-Step${deepEchoActive ? ' + Deep Echo' : ''}`;
   el.arenaVisibilityBadge.textContent = state.room.isPrivate ? 'Private' : 'Public';
 
   const isHost = Boolean(state.user && state.room.hostUserId === state.user.id);
-  const inMatch = state.room.state === 'match' && state.match;
+  const botCount = (state.room.members || []).filter((m) => m.isBot).length;
 
+  el.btnAddBot.hidden = !(isHost && !inMatch);
+  el.btnRemoveBot.hidden = !(isHost && !inMatch && botCount > 0);
   el.btnStartMatch.hidden = !(isHost && !inMatch);
   el.btnReturnLobby.hidden = !(isHost && inMatch);
   el.btnResultsLobby.hidden = !isHost;
@@ -882,20 +1168,32 @@ function renderMatchHud() {
   if (!state.room) return;
   if (state.room.state !== 'match' || !state.match) {
     el.hudPhase.textContent = 'Lobby Sandbox';
-    el.matchTimer.textContent = '02:00';
+    el.hudKeys.textContent = 'Staging';
+    el.hudDwellBar.style.width = '0%';
+    el.matchTimer.textContent = '01:50';
     el.playerStatusBadge.textContent = 'Staging';
     el.playerStatusBadge.className = 'hud-value';
     el.playerStreak.textContent = '0';
-    el.moveHistoryTrail.textContent = 'Use WASD / Arrows to walk';
+    el.moveHistoryTrail.textContent = 'Use WASD / Arrows to walk · Press F for Full Screen';
     return;
   }
 
-  el.hudPhase.textContent = state.match.ended ? 'Match Complete' : 'Subterranean Run';
-  el.matchTimer.textContent = formatTimer(state.match.remainingSec);
+  const m = state.match;
+  el.hudPhase.textContent = m.ended
+    ? `Ended (Lv ${m.level})`
+    : `Lv ${m.level}/${m.maxLevel}`;
+  const totalKeys = (m.keys || []).length;
+  const doneKeys = (m.keys || []).filter((k) => k.activated).length;
+  el.hudKeys.textContent =
+    totalKeys === 0 || m.portalsUnlocked
+      ? `${doneKeys}/${totalKeys} OPEN`
+      : `${doneKeys}/${totalKeys} Sealed`;
+  el.hudKeys.style.color = m.portalsUnlocked ? 'var(--emerald)' : 'var(--amber)';
 
-  const me = state.user
-    ? state.match.players.find((p) => p.userId === state.user.id)
-    : null;
+  el.matchTimer.textContent = formatTimer(m.remainingSec);
+  el.matchTimer.style.color = m.hurryUpActive ? 'var(--crimson)' : '';
+
+  const me = state.user ? m.players.find((p) => p.userId === state.user.id) : null;
 
   if (!me) {
     el.playerStatusBadge.textContent = 'Spectator';
@@ -906,7 +1204,7 @@ function renderMatchHud() {
   }
 
   const statusMap = {
-    alive: { label: 'Alive', cls: 'hud-value hud-value--alive' },
+    alive: { label: me.shields > 0 ? `Alive · 🛡${me.shields}` : 'Alive', cls: 'hud-value hud-value--alive' },
     ghost: { label: 'Ghost', cls: 'hud-value hud-value--ghost' },
     escaped: { label: 'Escaped', cls: 'hud-value hud-value--escaped' },
   };
@@ -920,25 +1218,27 @@ function renderMatchHud() {
   el.moveHistoryTrail.textContent = trail || 'Awaiting 1st step';
 }
 
-function renderMatchResults(reason, outcome) {
+function renderMatchResults(reason, levelReached, outcome) {
   el.matchResultsBanner.hidden = false;
   const reasonMap = {
-    all_resolved: 'All operatives resolved!',
-    time_expired: 'Cavern oxygen timer expired!',
+    expedition_victory: `Cleared Depth Level ${levelReached}!`,
+    all_resolved: `Squad resolved at Level ${levelReached}.`,
+    time_expired: `Sector collapsed at Level ${levelReached}!`,
   };
   el.resultsHeadline.textContent =
     outcome && outcome.winner
-      ? `Winner: ${outcome.winner.username}`
+      ? `Champion: ${outcome.winner.username}`
       : 'Expedition Ended';
-  el.resultsSubtext.textContent = `${reasonMap[reason] || 'Expedition finished.'} Career stats saved to SQLite.`;
+  el.resultsSubtext.textContent = `${reasonMap[reason] || 'Expedition finished.'} Career scores saved to SQLite.`;
 
   el.resultsPodium.innerHTML = '';
   const summary = (outcome && outcome.summary) || [];
   summary.forEach((p, idx) => {
     const row = document.createElement('div');
     row.className = 'podium-row';
+    const firstTag = p.firstFinishes > 0 ? ` · 🏆${p.firstFinishes}` : '';
     row.innerHTML = `
-      <span>#${idx + 1} ${escapeHtml(p.username)} (${escapeHtml(p.status)})</span>
+      <span>#${idx + 1} ${escapeHtml(p.username)} (${escapeHtml(p.status)}${firstTag})</span>
       <strong class="tabular" style="color:var(--amber)">${p.score} pts</strong>
     `;
     el.resultsPodium.appendChild(row);
@@ -950,7 +1250,6 @@ function renderMatchResults(reason, outcome) {
 // ---------------------------------------------------------------------------
 
 function renderScoreboard() {
-  // Room scores
   el.roomScoresList.innerHTML = '';
   if (!state.room) {
     el.roomScoresList.innerHTML =
@@ -961,13 +1260,14 @@ function renderScoreboard() {
       const li = document.createElement('li');
       li.className = 'score-row';
       const isLeader = idx === 0 && p.score > 0;
+      const shieldTxt = p.shields > 0 ? ` · 🛡${p.shields}` : '';
       li.innerHTML = `
         <div class="score-left">
           ${isLeader ? `<span class="crown-badge">${crownSvgMarkup()}</span>` : `<span class="rank-num">#${idx + 1}</span>`}
           <span class="avatar-slot">${renderAvatarSVG(p.avatarId, 28)}</span>
           <div class="score-meta">
             <span class="score-name">${escapeHtml(p.username)}</span>
-            <span class="score-sub">Streak ${p.streak} · Shards ${p.shards}</span>
+            <span class="score-sub">Streak ${p.streak} · Shards ${p.shards}${shieldTxt}</span>
           </div>
         </div>
         <div class="score-right">
@@ -981,14 +1281,14 @@ function renderScoreboard() {
     state.room.members.forEach((m, idx) => {
       const li = document.createElement('li');
       li.className = 'score-row';
-      const isHost = m.userId === state.room.hostUserId;
+      const roleLabel = m.isBot ? 'AI Rival Bot' : m.userId === state.room.hostUserId ? 'Room Host' : 'In Lobby';
       li.innerHTML = `
         <div class="score-left">
           <span class="rank-num">#${idx + 1}</span>
           <span class="avatar-slot">${renderAvatarSVG(m.avatarId, 28)}</span>
           <div class="score-meta">
             <span class="score-name">${escapeHtml(m.username)}</span>
-            <span class="score-sub">${isHost ? 'Room Host' : 'In Lobby'}</span>
+            <span class="score-sub">${roleLabel}</span>
           </div>
         </div>
         <div class="score-right">
@@ -999,7 +1299,6 @@ function renderScoreboard() {
     });
   }
 
-  // All-Time Office Leaderboard
   el.officeLeaderboardList.innerHTML = '';
   if (!state.leaderboard || state.leaderboard.length === 0) {
     el.officeLeaderboardList.innerHTML =
@@ -1188,7 +1487,7 @@ function dispatchDirection(dir) {
     return;
   }
 
-  if (state.room.state === 'match' && state.match && !state.match.ended) {
+  if (state.room.state === 'match' && state.match && !state.match.ended && !state.match.transitioning) {
     state.socket.emit('player_move', { dir }, (res) => {
       if (!res) return;
       if (res.blocked) {
@@ -1214,14 +1513,16 @@ function checkHeartbeatTension() {
       nx < state.match.width &&
       ny >= 0 &&
       ny < state.match.height &&
-      state.match.grid[ny][nx] !== 1
+      state.match.grid[ny][nx] !== 1 &&
+      state.match.grid[ny][nx] !== 5
     ) {
       if (
         checkLocalMoveRisk(
           me.actionHistory || [],
           dir,
           state.match.memoryDepth,
-          state.match.activeModifiers || []
+          state.match.activeModifiers || [],
+          state.match.deepEcho
         )
       ) {
         dangerCount += 1;
@@ -1261,25 +1562,36 @@ function handleCanvasClick(event) {
   const normY = (event.clientY - rect.top) / rect.height;
 
   if (state.room.state === 'lobby') {
-    const gx = Math.floor(normX * state.room.lobbyWidth);
-    const gy = Math.floor(normY * state.room.lobbyHeight);
+    const gx = Math.max(0, Math.min(state.room.lobbyWidth - 1, Math.floor(normX * state.room.lobbyWidth)));
+    const gy = Math.max(0, Math.min(state.room.lobbyHeight - 1, Math.floor(normY * state.room.lobbyHeight)));
     state.socket.emit('lobby_move', { x: gx, y: gy });
     soundEngine.playFootstep(0);
     return;
   }
 
-  if (state.room.state === 'match' && state.match && !state.match.ended) {
-    const gx = Math.max(0, Math.min(state.match.width - 1, Math.floor(normX * state.match.width)));
-    const gy = Math.max(0, Math.min(state.match.height - 1, Math.floor(normY * state.match.height)));
+  if (state.room.state === 'match' && state.match && !state.match.ended && !state.match.transitioning) {
+    const cols = state.match.width;
+    const rows = state.match.height;
+    const w = el.canvas.width;
+    const h = el.canvas.height;
+    const tileSize = Math.min(w / cols, h / rows);
+    const offsetX = (w - cols * tileSize) / 2;
+    const offsetY = (h - rows * tileSize) / 2;
+    const canvasX = normX * w;
+    const canvasY = normY * h;
+    const gx = Math.max(0, Math.min(cols - 1, Math.floor((canvasX - offsetX) / tileSize)));
+    const gy = Math.max(0, Math.min(rows - 1, Math.floor((canvasY - offsetY) / tileSize)));
+
     const me = state.user
       ? state.match.players.find((p) => p.userId === state.user.id)
       : null;
 
     if (me && me.status === 'ghost') {
       state.ghostTargetTile = { x: gx, y: gy };
-      state.socket.emit('spectator_decoy', { x: gx, y: gy }, (res) => {
+      const evt = state.ghostClickMode === 'sky' ? 'spectator_sky_drop' : 'spectator_decoy';
+      state.socket.emit(evt, { x: gx, y: gy }, (res) => {
         if (res && !res.ok && res.error) {
-          showToast({ title: 'Decoy Recharging', body: res.error, durationMs: 1800 });
+          showToast({ title: 'Ghost Ability Cooldown', body: res.error, durationMs: 1800 });
         }
       });
       return;
@@ -1299,7 +1611,7 @@ function handleCanvasClick(event) {
 }
 
 // ---------------------------------------------------------------------------
-// 60fps Canvas Renderer (Lobby Sandbox + Subterranean Cavern & Hidden Clues)
+// 60fps Canvas Renderer (Humanoids, Hazards, Keys, Power-Ups, Hidden Clues)
 // ---------------------------------------------------------------------------
 
 function drawSubtleFractureClue(c, px, py, tileSize, intensity, now) {
@@ -1307,8 +1619,7 @@ function drawSubtleFractureClue(c, px, py, tileSize, intensity, now) {
   const alpha = intensity * pulse;
 
   c.save();
-  // Branching hairline basalt crack
-  c.strokeStyle = `rgba(239, 68, 68, ${(alpha * 0.65).toFixed(3)})`;
+  c.strokeStyle = `rgba(239, 68, 68, ${(alpha * 0.68).toFixed(3)})`;
   c.lineWidth = 1.25;
   c.beginPath();
   c.moveTo(px + tileSize * 0.25, py + tileSize * 0.35);
@@ -1318,14 +1629,12 @@ function drawSubtleFractureClue(c, px, py, tileSize, intensity, now) {
   c.lineTo(px + tileSize * 0.56, py + tileSize * 0.76);
   c.stroke();
 
-  // Micro-flicker along border seam
-  c.strokeStyle = `rgba(245, 158, 11, ${(alpha * 0.42).toFixed(3)})`;
+  c.strokeStyle = `rgba(245, 158, 11, ${(alpha * 0.44).toFixed(3)})`;
   c.lineWidth = 1.4;
   c.strokeRect(px + 2.5, py + 2.5, tileSize - 5, tileSize - 5);
 
-  // Occasional subtle rising dust spark
   if (Math.sin(now * 0.014 + px + py) > 0.78) {
-    const drift = ((now * 0.02 + px) % 10);
+    const drift = (now * 0.02 + px) % 10;
     c.fillStyle = `rgba(239, 68, 68, ${(alpha * 0.75).toFixed(3)})`;
     c.beginPath();
     c.arc(px + tileSize * 0.52, py + tileSize * 0.65 - drift, 1.8, 0, Math.PI * 2);
@@ -1334,13 +1643,36 @@ function drawSubtleFractureClue(c, px, py, tileSize, intensity, now) {
   c.restore();
 }
 
+function stepAndGetAnimPos(keyPrefix, ent, now) {
+  const key = `${keyPrefix}:${ent.userId}`;
+  let anim = state.playerAnim.get(key);
+  if (!anim) {
+    anim = { visX: ent.x, visY: ent.y, walkPhase: 0, movingUntil: 0 };
+    state.playerAnim.set(key, anim);
+  }
+  const dx = ent.x - anim.visX;
+  const dy = ent.y - anim.visY;
+  const dist = Math.hypot(dx, dy);
+  const isMoving = dist > 0.02 || now < anim.movingUntil;
+  if (dist > 0.01) {
+    anim.visX += dx * 0.32;
+    anim.visY += dy * 0.32;
+  } else {
+    anim.visX = ent.x;
+    anim.visY = ent.y;
+  }
+  if (isMoving) {
+    anim.walkPhase += 0.35;
+  }
+  return { visX: anim.visX, visY: anim.visY, walkPhase: anim.walkPhase, isMoving };
+}
+
 function renderCanvasFrame(now) {
   const w = el.canvas.width;
   const h = el.canvas.height;
   ctx.clearRect(0, 0, w, h);
 
-  // Subtle dark slate backdrop
-  ctx.fillStyle = '#090c10';
+  ctx.fillStyle = '#07090d';
   ctx.fillRect(0, 0, w, h);
 
   if (!state.room) {
@@ -1350,7 +1682,6 @@ function renderCanvasFrame(now) {
 
   ctx.save();
 
-  // Camera shake decay
   if (state.shakePower > 0.2) {
     const sx = (Math.random() - 0.5) * state.shakePower;
     const sy = (Math.random() - 0.5) * state.shakePower;
@@ -1389,7 +1720,6 @@ function renderLobbySandbox(c, w, h, now) {
       c.lineWidth = 1;
       c.strokeRect(px, py, tileSize, tileSize);
 
-      // Decorative staging ring in center
       if (x === Math.floor(cols / 2) && y === Math.floor(rows / 2)) {
         c.strokeStyle = 'rgba(245, 158, 11, 0.28)';
         c.lineWidth = 2;
@@ -1400,23 +1730,25 @@ function renderLobbySandbox(c, w, h, now) {
     }
   }
 
-  // Subtle floor prompt text
-  c.fillStyle = 'rgba(154, 167, 184, 0.36)';
+  c.fillStyle = 'rgba(154, 167, 184, 0.42)';
   c.font = '600 12px system-ui, sans-serif';
   c.textAlign = 'center';
   c.fillText(
-    'STAGING SANDBOX — Walk with WASD / Arrows or Click · Pop Emotes & Vote Modifiers Below',
+    'STAGING SANDBOX — Walk with WASD / Arrows or Click · Press F for Full Screen · Pop Emotes & Add Rival Bots',
     w / 2,
     offsetY + 20
   );
 
   for (const m of state.room.members || []) {
-    const cx = offsetX + (m.x + 0.5) * tileSize;
-    const cy = offsetY + (m.y + 0.5) * tileSize;
-    drawAvatarToken(c, cx, cy, tileSize * 0.32, m.avatarId, {
+    const anim = stepAndGetAnimPos('lobby', m, now);
+    const cx = offsetX + (anim.visX + 0.5) * tileSize;
+    const cy = offsetY + (anim.visY + 0.5) * tileSize;
+    drawAvatarToken(c, cx, cy, tileSize * 0.34, m.avatarId, {
       facing: m.facing,
       username: m.username,
       emote: m.emote,
+      walkPhase: anim.walkPhase,
+      isMoving: anim.isMoving,
       isSelf: state.user && m.userId === state.user.id,
       isLeader: m.userId === state.room.hostUserId,
     });
@@ -1436,6 +1768,21 @@ function renderMatchCavern(c, w, h, now) {
   const isDarkout = activeMods.includes('darkout');
   const isFaintTremors = activeMods.includes('seismic_flux');
   const clueBaseIntensity = isFaintTremors ? 0.34 : 0.72;
+  const elapsedSinceSync = Math.max(0, now - state.matchSyncedAt);
+
+  // Update local live Sinkhole Dwell HUD meter
+  if (me && me.status === 'alive' && !m.ended && !m.transitioning) {
+    const ratio = Math.min(1, ((me.dwellMs || 0) + elapsedSinceSync) / (m.maxDwellMs || 4200));
+    el.hudDwellBar.style.width = `${Math.round(ratio * 100)}%`;
+    el.hudDwellBar.style.backgroundColor =
+      ratio > 0.7 ? 'var(--crimson)' : ratio > 0.42 ? 'var(--amber)' : 'var(--teal)';
+    if (ratio > 0.66 && now - state.lastSinkholeAudioAt > 950) {
+      state.lastSinkholeAudioAt = now;
+      soundEngine.playSinkholeWarning(ratio);
+    }
+  } else {
+    el.hudDwellBar.style.width = '0%';
+  }
 
   // Compute adjacent prohibited tiles for Hidden Environmental Clues
   const dangerTiles = new Set();
@@ -1443,15 +1790,15 @@ function renderMatchCavern(c, w, h, now) {
     for (const dir of ['N', 'S', 'E', 'W']) {
       const nx = me.x + DIRS[dir].dx;
       const ny = me.y + DIRS[dir].dy;
-      if (nx >= 0 && nx < cols && ny >= 0 && ny < rows && m.grid[ny][nx] !== 1) {
-        if (checkLocalMoveRisk(me.actionHistory || [], dir, m.memoryDepth, activeMods)) {
+      if (nx >= 0 && nx < cols && ny >= 0 && ny < rows && m.grid[ny][nx] !== 1 && m.grid[ny][nx] !== 5) {
+        if (checkLocalMoveRisk(me.actionHistory || [], dir, m.memoryDepth, activeMods, m.deepEcho)) {
           dangerTiles.add(`${nx},${ny}`);
         }
       }
     }
   }
 
-  // Render Grid Tiles
+  // 1. Render Grid Tiles (0 floor, 1 pillar, 2 portal, 4 crumbling slab, 5 collapsed chasm)
   for (let y = 0; y < rows; y += 1) {
     for (let x = 0; x < cols; x += 1) {
       const px = offsetX + x * tileSize;
@@ -1459,44 +1806,95 @@ function renderMatchCavern(c, w, h, now) {
       const tile = m.grid[y][x];
 
       if (tile === 1) {
-        // Solid Basalt Pillar
-        c.fillStyle = '#0a0d11';
+        c.fillStyle = '#090c10';
         c.fillRect(px, py, tileSize, tileSize);
         c.fillStyle = '#1b2430';
         c.fillRect(px + 3, py + 3, tileSize - 6, tileSize - 6);
         c.strokeStyle = 'rgba(255,255,255,0.08)';
         c.lineWidth = 1;
         c.strokeRect(px + 3, py + 3, tileSize - 6, tileSize - 6);
-      } else {
-        // Walkable Stone Floor
-        c.fillStyle = (x + y) % 2 === 0 ? '#11161e' : '#131922';
+      } else if (tile === 5) {
+        // Collapsed Abyssal Chasm
+        c.fillStyle = '#030406';
         c.fillRect(px, py, tileSize, tileSize);
-        c.strokeStyle = 'rgba(255,255,255,0.04)';
+        c.strokeStyle = 'rgba(239, 68, 68, 0.28)';
+        c.lineWidth = 1.2;
+        c.strokeRect(px + 2, py + 2, tileSize - 4, tileSize - 4);
+      } else {
+        // Stone floor (0), Crumbling Slab (4), or Portal Pad (2)
+        c.fillStyle =
+          tile === 4
+            ? '#1d1914'
+            : (x + y) % 2 === 0
+            ? '#11161e'
+            : '#131922';
+        c.fillRect(px, py, tileSize, tileSize);
+        c.strokeStyle =
+          tile === 4 ? 'rgba(245, 158, 11, 0.22)' : 'rgba(255,255,255,0.04)';
         c.lineWidth = 1;
         c.strokeRect(px, py, tileSize, tileSize);
 
-        // Exit Portal (2)
-        if (tile === 2) {
-          const pulse = 0.65 + 0.35 * Math.sin(now * 0.005);
-          const cx = px + tileSize / 2;
-          const cy = py + tileSize / 2;
-          const grad = c.createRadialGradient(cx, cy, 3, cx, cy, tileSize * 0.48);
-          grad.addColorStop(0, `rgba(251, 191, 36, ${0.95 * pulse})`);
-          grad.addColorStop(0.6, `rgba(245, 158, 11, ${0.35 * pulse})`);
-          grad.addColorStop(1, 'rgba(245, 158, 11, 0)');
-          c.fillStyle = grad;
+        // Crumbling slab cracks motif
+        if (tile === 4) {
+          c.strokeStyle = 'rgba(217, 119, 6, 0.5)';
+          c.lineWidth = 1.2;
           c.beginPath();
-          c.arc(cx, cy, tileSize * 0.48, 0, Math.PI * 2);
-          c.fill();
-
-          c.strokeStyle = '#fbbf24';
-          c.lineWidth = 2;
-          c.beginPath();
-          c.arc(cx, cy, tileSize * 0.28, 0, Math.PI * 2);
+          c.moveTo(px + tileSize * 0.18, py + tileSize * 0.25);
+          c.lineTo(px + tileSize * 0.5, py + tileSize * 0.55);
+          c.lineTo(px + tileSize * 0.82, py + tileSize * 0.35);
           c.stroke();
         }
 
-        // Hidden Environmental Clue on lethal adjacent tiles
+        // Exit Portal (2)
+        if (tile === 2) {
+          const portalIdx = (m.portals || []).findIndex((p) => p.x === x && p.y === y);
+          const isShiftedActive =
+            !m.shiftingPortals || portalIdx === -1 || portalIdx === m.activePortalIndex;
+          const cx = px + tileSize / 2;
+          const cy = py + tileSize / 2;
+
+          if (!m.portalsUnlocked) {
+            // Sealed Portal
+            c.strokeStyle = 'rgba(148, 163, 184, 0.45)';
+            c.lineWidth = 2;
+            c.beginPath();
+            c.arc(cx, cy, tileSize * 0.3, 0, Math.PI * 2);
+            c.stroke();
+            c.beginPath();
+            c.moveTo(cx - tileSize * 0.2, cy - tileSize * 0.2);
+            c.lineTo(cx + tileSize * 0.2, cy + tileSize * 0.2);
+            c.moveTo(cx + tileSize * 0.2, cy - tileSize * 0.2);
+            c.lineTo(cx - tileSize * 0.2, cy + tileSize * 0.2);
+            c.stroke();
+          } else if (!isShiftedActive) {
+            // Dormant shifted portal
+            c.strokeStyle = 'rgba(245, 158, 11, 0.28)';
+            c.lineWidth = 1.5;
+            c.setLineDash([4, 4]);
+            c.beginPath();
+            c.arc(cx, cy, tileSize * 0.28, 0, Math.PI * 2);
+            c.stroke();
+            c.setLineDash([]);
+          } else {
+            // Blazing Unsealed Exit Portal
+            const pulse = 0.65 + 0.35 * Math.sin(now * 0.006);
+            const grad = c.createRadialGradient(cx, cy, 3, cx, cy, tileSize * 0.52);
+            grad.addColorStop(0, `rgba(251, 191, 36, ${0.98 * pulse})`);
+            grad.addColorStop(0.55, `rgba(245, 158, 11, ${0.42 * pulse})`);
+            grad.addColorStop(1, 'rgba(245, 158, 11, 0)');
+            c.fillStyle = grad;
+            c.beginPath();
+            c.arc(cx, cy, tileSize * 0.52, 0, Math.PI * 2);
+            c.fill();
+
+            c.strokeStyle = '#fbbf24';
+            c.lineWidth = 2.4;
+            c.beginPath();
+            c.arc(cx, cy, tileSize * 0.3, 0, Math.PI * 2);
+            c.stroke();
+          }
+        }
+
         if (dangerTiles.has(`${x},${y}`)) {
           drawSubtleFractureClue(c, px, py, tileSize, clueBaseIntensity, now);
         }
@@ -1504,12 +1902,50 @@ function renderMatchCavern(c, w, h, now) {
     }
   }
 
-  // Render Echo Shards
+  // 2. Render Portal Relay Key Switches
+  for (const k of m.keys || []) {
+    const cx = offsetX + (k.x + 0.5) * tileSize;
+    const cy = offsetY + (k.y + 0.5) * tileSize;
+    c.save();
+    if (k.activated) {
+      c.fillStyle = 'rgba(34, 197, 94, 0.22)';
+      c.strokeStyle = '#22c55e';
+      c.lineWidth = 2;
+      c.beginPath();
+      c.arc(cx, cy, tileSize * 0.3, 0, Math.PI * 2);
+      c.fill();
+      c.stroke();
+      c.beginPath();
+      c.moveTo(cx - tileSize * 0.12, cy);
+      c.lineTo(cx - tileSize * 0.02, cy + tileSize * 0.11);
+      c.lineTo(cx + tileSize * 0.14, cy - tileSize * 0.1);
+      c.stroke();
+    } else {
+      const pulse = 0.65 + 0.35 * Math.sin(now * 0.007 + k.x);
+      c.fillStyle = `rgba(245, 158, 11, ${0.22 * pulse})`;
+      c.strokeStyle = '#fbbf24';
+      c.lineWidth = 2;
+      c.beginPath();
+      c.arc(cx, cy, tileSize * 0.32, 0, Math.PI * 2);
+      c.fill();
+      c.stroke();
+      // Key icon stem & teeth
+      c.fillStyle = '#fef3c7';
+      c.beginPath();
+      c.arc(cx - tileSize * 0.07, cy, tileSize * 0.08, 0, Math.PI * 2);
+      c.fill();
+      c.fillRect(cx - tileSize * 0.01, cy - 1.5, tileSize * 0.18, 3);
+      c.fillRect(cx + tileSize * 0.1, cy + 1, 2.5, tileSize * 0.08);
+    }
+    c.restore();
+  }
+
+  // 3. Render Echo Shards
   for (const shard of m.shards || []) {
     if (shard.collected) continue;
     const cx = offsetX + (shard.x + 0.5) * tileSize;
     const cy = offsetY + (shard.y + 0.5) * tileSize + Math.sin(now * 0.006 + shard.x) * 2.2;
-    const r = tileSize * 0.2;
+    const r = tileSize * 0.19;
     c.save();
     c.fillStyle = '#14b8a6';
     c.strokeStyle = '#99f6e4';
@@ -1525,7 +1961,121 @@ function renderMatchCavern(c, w, h, now) {
     c.restore();
   }
 
-  // Ghost Decoy Vibrations (identical subtle floor clue aesthetics!)
+  // 4. Render Power-Ups (Shield, Phase Boots, Quake)
+  for (const pwr of m.powerups || []) {
+    if (pwr.collected) continue;
+    const cx = offsetX + (pwr.x + 0.5) * tileSize;
+    const cy = offsetY + (pwr.y + 0.5) * tileSize + Math.cos(now * 0.005 + pwr.y) * 2;
+    const r = tileSize * 0.23;
+    const color =
+      pwr.type === 'shield' ? '#38bdf8' : pwr.type === 'phase' ? '#fbbf24' : '#ef4444';
+    const glyph = pwr.type === 'shield' ? '🛡' : pwr.type === 'phase' ? '⚡' : '💥';
+
+    c.save();
+    c.fillStyle = 'rgba(11, 14, 18, 0.82)';
+    c.strokeStyle = color;
+    c.lineWidth = 2;
+    c.beginPath();
+    c.arc(cx, cy, r, 0, Math.PI * 2);
+    c.fill();
+    c.stroke();
+    c.font = `700 ${Math.max(10, Math.floor(tileSize * 0.34))}px system-ui, sans-serif`;
+    c.textAlign = 'center';
+    c.textBaseline = 'middle';
+    c.fillText(glyph, cx, cy + 1);
+    c.restore();
+  }
+
+  // 5. Render Incoming Sky Boulders & Ground Tectonic Spikes
+  const wallNow = Date.now();
+  for (const hz of m.hazards || []) {
+    const px = offsetX + hz.x * tileSize;
+    const py = offsetY + hz.y * tileSize;
+    const cx = px + tileSize / 2;
+    const cy = py + tileSize / 2;
+    const progress = Math.max(0, Math.min(1, 1 - (hz.impactAt - wallNow) / (hz.warnMs || 1200)));
+
+    c.save();
+    if (hz.type === 'sky') {
+      // Growing target shadow on ground
+      c.fillStyle = `rgba(239, 68, 68, ${(0.18 + progress * 0.35).toFixed(3)})`;
+      c.beginPath();
+      c.ellipse(cx, cy + tileSize * 0.18, tileSize * (0.18 + progress * 0.22), tileSize * 0.12, 0, 0, Math.PI * 2);
+      c.fill();
+
+      c.strokeStyle = `rgba(245, 158, 11, ${(0.55 + progress * 0.45).toFixed(3)})`;
+      c.lineWidth = 2;
+      c.beginPath();
+      c.arc(cx, cy, tileSize * (0.44 - progress * 0.14), 0, Math.PI * 2);
+      c.stroke();
+
+      // Falling jagged stalactite boulder from the sky
+      const rockY = cy - (1 - progress) * tileSize * 4.5;
+      const rockR = tileSize * 0.28;
+      c.strokeStyle = 'rgba(245, 158, 11, 0.35)';
+      c.lineWidth = 2;
+      c.beginPath();
+      c.moveTo(cx, rockY);
+      c.lineTo(cx, rockY - tileSize * 0.7);
+      c.stroke();
+
+      c.fillStyle = '#475569';
+      c.strokeStyle = '#f59e0b';
+      c.lineWidth = 1.8;
+      c.beginPath();
+      c.moveTo(cx - rockR, rockY - rockR * 0.3);
+      c.lineTo(cx, rockY - rockR);
+      c.lineTo(cx + rockR, rockY - rockR * 0.2);
+      c.lineTo(cx + rockR * 0.7, rockY + rockR * 0.75);
+      c.lineTo(cx - rockR * 0.65, rockY + rockR * 0.8);
+      c.closePath();
+      c.fill();
+      c.stroke();
+    } else {
+      // Ground Spike Telegraph: boiling magma fissure & emerging spike tips
+      c.fillStyle = `rgba(239, 68, 68, ${(0.16 + progress * 0.38).toFixed(3)})`;
+      c.fillRect(px + 2, py + 2, tileSize - 4, tileSize - 4);
+      c.strokeStyle = '#ef4444';
+      c.lineWidth = 2;
+      c.beginPath();
+      c.arc(cx, cy, tileSize * (0.2 + progress * 0.2), 0, Math.PI * 2);
+      c.stroke();
+
+      if (progress > 0.55) {
+        const spikeH = (progress - 0.55) * 1.4 * tileSize;
+        c.fillStyle = '#fca5a5';
+        c.beginPath();
+        c.moveTo(cx - tileSize * 0.22, cy + tileSize * 0.2);
+        c.lineTo(cx - tileSize * 0.1, cy + tileSize * 0.2 - spikeH);
+        c.lineTo(cx, cy + tileSize * 0.2);
+        c.lineTo(cx + tileSize * 0.12, cy + tileSize * 0.2 - spikeH * 1.15);
+        c.lineTo(cx + tileSize * 0.24, cy + tileSize * 0.2);
+        c.closePath();
+        c.fill();
+      }
+    }
+    c.restore();
+  }
+
+  // 6. Hazard Impact Shockwaves
+  state.impactEffects = state.impactEffects.filter((im) => now - im.bornAt < 650);
+  for (const im of state.impactEffects) {
+    const age = (now - im.bornAt) / 650;
+    const cx = offsetX + (im.x + 0.5) * tileSize;
+    const cy = offsetY + (im.y + 0.5) * tileSize;
+    c.save();
+    c.strokeStyle =
+      im.type === 'sky'
+        ? `rgba(245, 158, 11, ${(1 - age).toFixed(3)})`
+        : `rgba(239, 68, 68, ${(1 - age).toFixed(3)})`;
+    c.lineWidth = 3 * (1 - age) + 1;
+    c.beginPath();
+    c.arc(cx, cy, tileSize * (0.22 + age * 0.85), 0, Math.PI * 2);
+    c.stroke();
+    c.restore();
+  }
+
+  // 7. Ghost Decoy Vibrations
   state.decoyEffects = state.decoyEffects.filter((d) => now - d.bornAt < 4200);
   for (const decoy of state.decoyEffects) {
     const px = offsetX + decoy.x * tileSize;
@@ -1534,24 +2084,33 @@ function renderMatchCavern(c, w, h, now) {
     drawSubtleFractureClue(c, px, py, tileSize, 0.8 * fade, now);
   }
 
-  // Determine #1 leader
+  // 8. Render Humanoid Operatives & Bots
   const sortedByScore = [...m.players].sort((a, b) => b.score - a.score);
   const leaderId = sortedByScore[0] && sortedByScore[0].score > 0 ? sortedByScore[0].userId : null;
 
-  // Render Players
   for (const p of m.players) {
-    const cx = offsetX + (p.x + 0.5) * tileSize;
-    const cy = offsetY + (p.y + 0.5) * tileSize;
-    drawAvatarToken(c, cx, cy, tileSize * 0.33, p.avatarId, {
+    const anim = stepAndGetAnimPos('match', p, now);
+    const cx = offsetX + (anim.visX + 0.5) * tileSize;
+    const cy = offsetY + (anim.visY + 0.5) * tileSize;
+    const pDwellRatio =
+      p.status === 'alive' && !m.ended && !m.transitioning
+        ? Math.min(1, ((p.dwellMs || 0) + elapsedSinceSync) / (m.maxDwellMs || 4200))
+        : 0;
+
+    drawAvatarToken(c, cx, cy, tileSize * 0.34, p.avatarId, {
       status: p.status,
       facing: p.facing,
       username: p.username,
+      hasShield: p.shields > 0,
+      dwellRatio: pDwellRatio,
+      walkPhase: anim.walkPhase,
+      isMoving: anim.isMoving,
       isSelf: state.user && p.userId === state.user.id,
       isLeader: p.userId === leaderId,
     });
   }
 
-  // Predator Strike Eruption Animations
+  // 9. Predator Eruption & Swallow Animations
   state.eruptions = state.eruptions.filter((e) => now - e.bornAt < 1300);
   for (const er of state.eruptions) {
     const age = (now - er.bornAt) / 1300;
@@ -1566,7 +2125,6 @@ function renderMatchCavern(c, w, h, now) {
     c.arc(cx, cy, radius, 0, Math.PI * 2);
     c.stroke();
 
-    // Jagged jaws spike silhouette
     if (age < 0.7) {
       const spikeAlpha = 1 - age / 0.7;
       c.fillStyle = `rgba(239, 68, 68, ${(spikeAlpha * 0.55).toFixed(3)})`;
@@ -1583,7 +2141,23 @@ function renderMatchCavern(c, w, h, now) {
     c.restore();
   }
 
-  // Spectator Ghost Pings
+  state.swallowEffects = state.swallowEffects.filter((sw) => now - sw.bornAt < 1100);
+  for (const sw of state.swallowEffects) {
+    const age = (now - sw.bornAt) / 1100;
+    const cx = offsetX + (sw.x + 0.5) * tileSize;
+    const cy = offsetY + (sw.y + 0.5) * tileSize;
+    c.save();
+    c.fillStyle = `rgba(3, 4, 6, ${(1 - age).toFixed(3)})`;
+    c.strokeStyle = `rgba(239, 68, 68, ${(1 - age).toFixed(3)})`;
+    c.lineWidth = 3;
+    c.beginPath();
+    c.arc(cx, cy, tileSize * 0.52 * (1 - age * 0.4), 0, Math.PI * 2);
+    c.fill();
+    c.stroke();
+    c.restore();
+  }
+
+  // 10. Spectator Ghost Pings
   state.pingEffects = state.pingEffects.filter((pg) => now - pg.bornAt < 3400);
   for (const pg of state.pingEffects) {
     const age = (now - pg.bornAt) / 3400;
@@ -1609,7 +2183,7 @@ function renderMatchCavern(c, w, h, now) {
     c.restore();
   }
 
-  // Burst Dust Motes
+  // 11. Burst Dust Motes
   const nextMotes = [];
   for (const pt of state.dustMotes) {
     pt.x += pt.vx;
@@ -1628,15 +2202,16 @@ function renderMatchCavern(c, w, h, now) {
   }
   state.dustMotes = nextMotes;
 
-  // Dynamic Lantern Darkness Vignette for living operative
+  // 12. Dynamic Lantern Darkness Vignette
   if (me && me.status === 'alive') {
-    const px = offsetX + (me.x + 0.5) * tileSize;
-    const py = offsetY + (me.y + 0.5) * tileSize;
-    const innerR = tileSize * (isDarkout ? 1.6 : 2.9);
-    const outerR = tileSize * (isDarkout ? 3.8 : 6.4);
+    const anim = stepAndGetAnimPos('match', me, now);
+    const px = offsetX + (anim.visX + 0.5) * tileSize;
+    const py = offsetY + (anim.visY + 0.5) * tileSize;
+    const innerR = tileSize * (isDarkout ? 1.8 : 3.2);
+    const outerR = tileSize * (isDarkout ? 4.2 : 7.0);
     const fog = c.createRadialGradient(px, py, innerR, px, py, outerR);
     fog.addColorStop(0, 'rgba(9, 12, 16, 0)');
-    fog.addColorStop(1, isDarkout ? 'rgba(6, 8, 11, 0.88)' : 'rgba(6, 8, 11, 0.62)');
+    fog.addColorStop(1, isDarkout ? 'rgba(6, 8, 11, 0.88)' : 'rgba(6, 8, 11, 0.56)');
     c.fillStyle = fog;
     c.fillRect(offsetX, offsetY, cols * tileSize, rows * tileSize);
   }
@@ -1712,6 +2287,17 @@ function wireEvents() {
       '2-Step: Predator also strikes if you repeat a 2-move rhythm (A, B → A, B).';
   });
 
+  el.roomLevelGroup.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-level]');
+    if (!btn) return;
+    const lv = Number(btn.dataset.level) || 1;
+    state.createStartLevel = lv;
+    for (const child of el.roomLevelGroup.querySelectorAll('[data-level]')) {
+      child.classList.toggle('is-active', Number(child.dataset.level) === lv);
+    }
+    el.levelHint.textContent = LEVEL_HINTS[lv] || LEVEL_HINTS[1];
+  });
+
   el.createRoomForm.addEventListener('submit', (e) => {
     e.preventDefault();
     if (!state.socket) return;
@@ -1722,6 +2308,7 @@ function wireEvents() {
         name: el.roomNameInput.value.trim(),
         isPrivate: state.createVisibilityPrivate,
         memoryDepth: state.createMemoryDepth,
+        startLevel: state.createStartLevel,
       },
       (res) => {
         if (!res || !res.ok) {
@@ -1743,6 +2330,7 @@ function wireEvents() {
         renderScoreboard();
         renderChatFeed();
         renderPresence();
+        requestAnimationFrame(syncCanvasResolution);
       }
     );
   });
@@ -1766,6 +2354,27 @@ function wireEvents() {
   });
 
   // Arena actions
+  el.btnAddBot.addEventListener('click', () => {
+    state.socket?.emit('add_bot', {}, (res) => {
+      if (res && !res.ok && res.error) {
+        showToast({ title: 'Rival Bot', body: res.error, durationMs: 2200 });
+      }
+    });
+  });
+  el.btnRemoveBot.addEventListener('click', () => {
+    state.socket?.emit('remove_bot', {});
+  });
+
+  el.btnFullscreen.addEventListener('click', () => toggleGameFullscreen());
+  el.btnStageFullscreen.addEventListener('click', () => toggleGameFullscreen());
+  document.addEventListener('fullscreenchange', () => {
+    if (!document.fullscreenElement && state.isFullscreen) {
+      applyFullscreenUIState(false);
+    } else if (document.fullscreenElement) {
+      applyFullscreenUIState(true);
+    }
+  });
+
   el.btnCopyLink.addEventListener('click', async () => {
     if (!state.room) return;
     const basePath = window.location.pathname
@@ -1788,11 +2397,13 @@ function wireEvents() {
     }
   });
 
-  el.btnLeaveRoom.addEventListener('click', () => {
+  el.btnLeaveRoom.addEventListener('click', async () => {
+    if (state.isFullscreen) await toggleGameFullscreen(false);
     state.socket?.emit('leave_room', () => {
       state.room = null;
       state.match = null;
       el.matchResultsBanner.hidden = true;
+      el.levelTransitionBanner.hidden = true;
       renderStageVisibility();
       renderScoreboard();
       renderChatFeed();
@@ -1823,7 +2434,7 @@ function wireEvents() {
     state.socket?.emit('lobby_emote', { emote: btn.dataset.emote });
   });
 
-  // Lobby Map Modifier Voting (single delegated listener over stable DOM cards)
+  // Lobby Map Modifier Voting
   el.modifierVotesGrid.addEventListener('click', (e) => {
     const card = e.target.closest('[data-modifier-id]');
     if (!card || !state.socket) return;
@@ -1840,7 +2451,18 @@ function wireEvents() {
     );
   });
 
-  // Ghost Spectator Preset Pings
+  // Ghost Spectator Mode & Preset Pings
+  el.btnGhostModeDecoy.addEventListener('click', () => {
+    state.ghostClickMode = 'decoy';
+    el.btnGhostModeDecoy.className = 'btn btn-primary btn-xs';
+    el.btnGhostModeSky.className = 'btn btn-secondary btn-xs';
+  });
+  el.btnGhostModeSky.addEventListener('click', () => {
+    state.ghostClickMode = 'sky';
+    el.btnGhostModeSky.className = 'btn btn-primary btn-xs';
+    el.btnGhostModeDecoy.className = 'btn btn-secondary btn-xs';
+  });
+
   el.ghostControls.addEventListener('click', (e) => {
     const btn = e.target.closest('[data-preset]');
     if (!btn || !state.socket) return;
@@ -1872,6 +2494,17 @@ function wireEvents() {
     if (activeTag === 'INPUT' || activeTag === 'TEXTAREA') return;
     if (!el.authModal.hidden || !el.avatarModal.hidden) return;
 
+    if ((e.key === 'f' || e.key === 'F') && state.room) {
+      e.preventDefault();
+      toggleGameFullscreen();
+      return;
+    }
+    if (e.key === 'Escape' && state.isFullscreen) {
+      e.preventDefault();
+      toggleGameFullscreen(false);
+      return;
+    }
+
     const keyMap = {
       ArrowUp: 'N',
       w: 'N',
@@ -1892,6 +2525,14 @@ function wireEvents() {
       dispatchDirection(dir);
     }
   });
+
+  // ResizeObserver keeps Canvas crisp during window resize & Fullscreen
+  if (typeof ResizeObserver === 'function') {
+    const ro = new ResizeObserver(() => syncCanvasResolution());
+    ro.observe(el.canvasStage);
+  } else {
+    window.addEventListener('resize', syncCanvasResolution);
+  }
 
   // Scoreboard tabs
   el.tabRoomScores.addEventListener('click', () => {
@@ -1950,7 +2591,6 @@ function wireEvents() {
     });
   });
 
-  // Auto-idle tracker (90s inactivity while in lobby)
   let idleTimer = null;
   let autoIdleActive = false;
   const resetIdleTimer = () => {
@@ -1995,9 +2635,9 @@ async function boot() {
   }
 
   wireEvents();
+  syncCanvasResolution();
   requestAnimationFrame(renderCanvasFrame);
 
-  // Hydrate existing session across page refreshes without noisy 401 on first visit
   try {
     const res = await apiFetch('/api/auth/session');
     if (res && res.authenticated && res.user) {
@@ -2011,7 +2651,6 @@ async function boot() {
     setToken('');
   }
 
-  // Preload public leaderboard even before login
   try {
     const lb = await apiFetch('/api/leaderboard');
     state.leaderboard = lb.leaderboard || [];
