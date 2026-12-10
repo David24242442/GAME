@@ -1,0 +1,14 @@
+# Echoes Beneath — Apache / XAMPP Security Guard
+# Prevents Apache from indexing or serving backend source, configs, or SQLite DB files
+# if this directory sits under XAMPP's DocumentRoot (e.g. D:\Users\USER\Workspaces\htdocs\GAME).
+
+Options -Indexes
+
+<FilesMatch "^(server\.js|db\.js|package\.json|package-lock\.json|\.env|\.server_secret|.*\.db.*|.*\.log)$">
+  Require all denied
+</FilesMatch>
+
+<IfModule mod_rewrite.c>
+  RewriteEngine On
+  RewriteRule ^(data|lib|test|deploy|node_modules)(/|$) - [F,L]
+</IfModule>

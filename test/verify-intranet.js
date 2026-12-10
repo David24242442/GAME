@@ -1,0 +1,420 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const http = require('node:http');
+const path = require('node:path');
+
+const SCRATCH_DB =
+  process.env.DB_PATH ||
+  '/home/antigravity/.gemini/jetski/brain/v1/default/jetski_remote_agents_3p_devbox/61045b72-a0eb-4d1a-88f9-216797288a6c/scratch/verify-test.db';
+
+// Ensure clean test database before requiring db/server
+for (const suffix of ['', '-wal', '-shm']) {
+  const f = SCRATCH_DB + suffix;
+  if (fs.existsSync(f)) fs.unlinkSync(f);
+}
+process.env.DB_PATH = SCRATCH_DB;
+process.env.PORT = '3099';
+
+const { startServer, checkMoveViolation } = require('../server');
+const db = require('../db');
+
+// Minimal pure-Node RFC 6455 WebSocket test client speaking the /socket.io compat protocol
+function createWsTestClient(baseUrl, token) {
+  return new Promise((resolve, reject) => {
+    const u = new URL(baseUrl);
+    const key = crypto.randomBytes(16).toString('base64');
+    const req = http.request({
+      hostname: u.hostname,
+      port: u.port,
+      path: `/socket.io/?EIO=4&transport=websocket&token=${encodeURIComponent(token)}`,
+      method: 'GET',
+      headers: {
+        Connection: 'Upgrade',
+        Upgrade: 'websocket',
+        'Sec-WebSocket-Key': key,
+        'Sec-WebSocket-Version': '13',
+      },
+    });
+
+    req.on('upgrade', (_res, socket, head) => {
+      let rxBuf = head && head.length > 0 ? Buffer.from(head) : Buffer.alloc(0);
+      let ackSeq = 1;
+      const pendingAcks = new Map();
+      const eventQueues = new Map();
+      const waiters = [];
+
+      function pushEvent(name, payload) {
+        for (let i = 0; i < waiters.length; i += 1) {
+          const w = waiters[i];
+          if (w.name === name && (!w.predicate || w.predicate(payload))) {
+            waiters.splice(i, 1);
+            clearTimeout(w.timer);
+            w.resolve(payload);
+            return;
+          }
+        }
+        if (!eventQueues.has(name)) eventQueues.set(name, []);
+        eventQueues.get(name).push(payload);
+      }
+
+      function sendMaskedText(str) {
+        const payload = Buffer.from(str, 'utf8');
+        const mask = crypto.randomBytes(4);
+        let header;
+        if (payload.length < 126) {
+          header = Buffer.alloc(6);
+          header[0] = 0x81;
+          header[1] = 0x80 | payload.length;
+          mask.copy(header, 2);
+        } else {
+          header = Buffer.alloc(8);
+          header[0] = 0x81;
+          header[1] = 0x80 | 126;
+          header.writeUInt16BE(payload.length, 2);
+          mask.copy(header, 4);
+        }
+        const masked = Buffer.from(payload);
+        for (let i = 0; i < masked.length; i += 1) {
+          masked[i] ^= mask[i & 3];
+        }
+        socket.write(Buffer.concat([header, masked]));
+      }
+
+      function drain() {
+        while (rxBuf.length >= 2) {
+          const b0 = rxBuf[0];
+          const b1 = rxBuf[1];
+          const opcode = b0 & 0x0f;
+          let len = b1 & 0x7f;
+          let offset = 2;
+          if (len === 126) {
+            if (rxBuf.length < 4) return;
+            len = rxBuf.readUInt16BE(2);
+            offset = 4;
+          } else if (len === 127) {
+            if (rxBuf.length < 10) return;
+            len = Number(rxBuf.readBigUInt64BE(2));
+            offset = 10;
+          }
+          if (rxBuf.length < offset + len) return;
+          const payload = rxBuf.subarray(offset, offset + len);
+          rxBuf = rxBuf.subarray(offset + len);
+
+          if (opcode === 0x8) {
+            socket.destroy();
+            return;
+          }
+          if (opcode === 0x1) {
+            const msg = JSON.parse(payload.toString('utf8'));
+            if (msg.t === 'welcome') {
+              client.sid = msg.sid;
+              resolve(client);
+            } else if (msg.t === 'ev') {
+              const firstArg = Array.isArray(msg.d) ? msg.d[0] : undefined;
+              pushEvent(msg.e, firstArg);
+            } else if (msg.t === 'ack') {
+              const fn = pendingAcks.get(msg.id);
+              if (fn) {
+                pendingAcks.delete(msg.id);
+                fn(Array.isArray(msg.d) ? msg.d[0] : undefined);
+              }
+            }
+          }
+        }
+      }
+
+      const client = {
+        sid: null,
+        emit(event, data, withAck = false) {
+          if (!withAck) {
+            sendMaskedText(JSON.stringify({ t: 'ev', e: event, d: data !== undefined ? [data] : [] }));
+            return Promise.resolve();
+          }
+          return new Promise((resAck) => {
+            const id = ackSeq++;
+            pendingAcks.set(id, resAck);
+            sendMaskedText(
+              JSON.stringify({ t: 'ev', e: event, d: data !== undefined ? [data] : [], id })
+            );
+          });
+        },
+        waitFor(event, predicate, timeoutMs = 4000) {
+          const q = eventQueues.get(event);
+          if (q && q.length > 0) {
+            for (let i = 0; i < q.length; i += 1) {
+              if (!predicate || predicate(q[i])) {
+                const match = q.splice(i, 1)[0];
+                return Promise.resolve(match);
+              }
+            }
+          }
+          return new Promise((resWait, rejWait) => {
+            const timer = setTimeout(() => {
+              const idx = waiters.findIndex((w) => w.resolve === resWait);
+              if (idx >= 0) waiters.splice(idx, 1);
+              rejWait(new Error(`Timed out waiting for event "${event}"`));
+            }, timeoutMs);
+            waiters.push({ name: event, predicate, resolve: resWait, timer });
+          });
+        },
+        clearEvent(event) {
+          eventQueues.delete(event);
+        },
+        close() {
+          socket.destroy();
+        },
+      };
+
+      socket.on('data', (chunk) => {
+        rxBuf = rxBuf.length === 0 ? chunk : Buffer.concat([rxBuf, chunk]);
+        drain();
+      });
+      socket.on('error', reject);
+      drain();
+    });
+
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+async function apiJson(baseUrl, pathName, options = {}) {
+  const resp = await fetch(`${baseUrl}${pathName}`, {
+    ...options,
+    headers: {
+      'Content-Type': 'application/json',
+      ...(options.headers || {}),
+    },
+  });
+  const body = await resp.json();
+  return { status: resp.status, body };
+}
+
+async function run() {
+  const { httpServer, port } = await startServer(3099, '127.0.0.1');
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    // 0. Pure unit checks on Never Repeat Yourself rules
+    assert.equal(checkMoveViolation(['N'], 'N', 1).violated, true);
+    assert.equal(checkMoveViolation(['N'], 'E', 1).violated, false);
+    assert.equal(checkMoveViolation(['E', 'N', 'E'], 'N', 2).violated, true);
+    assert.equal(checkMoveViolation(['E', 'N', 'E'], 'S', 2).violated, false);
+
+    // 0b. Unauthenticated /api/auth/session returns 200 & /favicon.ico returns 204
+    const unauthSession = await apiJson(baseUrl, '/api/auth/session');
+    assert.equal(unauthSession.status, 200);
+    assert.equal(unauthSession.body.authenticated, false);
+    assert.equal(unauthSession.body.user, null);
+
+    const favResp = await fetch(`${baseUrl}/favicon.ico`);
+    assert.equal(favResp.status, 204);
+
+    // 1. Register Alice & Bob, verify duplicate rejected, login, avatar change, /api/auth/me
+    const regAlice = await apiJson(baseUrl, '/api/auth/register', {
+      method: 'POST',
+      body: JSON.stringify({ username: 'alice', password: 'secret123', avatarId: 'warden' }),
+    });
+    assert.equal(regAlice.status, 201);
+    assert.ok(regAlice.body.token);
+
+    const dupAlice = await apiJson(baseUrl, '/api/auth/register', {
+      method: 'POST',
+      body: JSON.stringify({ username: 'ALICE', password: 'secret123', avatarId: 'warden' }),
+    });
+    assert.equal(dupAlice.status, 409);
+
+    const regBob = await apiJson(baseUrl, '/api/auth/register', {
+      method: 'POST',
+      body: JSON.stringify({ username: 'bob', password: 'secret123', avatarId: 'ember' }),
+    });
+    assert.equal(regBob.status, 201);
+
+    const loginAlice = await apiJson(baseUrl, '/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ username: 'alice', password: 'secret123' }),
+    });
+    assert.equal(loginAlice.status, 200);
+    const aliceToken = loginAlice.body.token;
+    const bobToken = regBob.body.token;
+
+    const swapRes = await apiJson(baseUrl, '/api/auth/avatar', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${aliceToken}` },
+      body: JSON.stringify({ avatarId: 'sonar' }),
+    });
+    assert.equal(swapRes.status, 200);
+    assert.equal(swapRes.body.user.avatar_id, 'sonar');
+
+    const meRes = await apiJson(baseUrl, '/api/auth/me', {
+      headers: { Authorization: `Bearer ${aliceToken}` },
+    });
+    assert.equal(meRes.status, 200);
+    assert.equal(meRes.body.user.avatar_id, 'sonar');
+
+    // 2. Connect both WebSocket clients and verify Online presence
+    const wsAlice = await createWsTestClient(baseUrl, aliceToken);
+    const wsBob = await createWsTestClient(baseUrl, bobToken);
+
+    const bobPresence = await wsBob.waitFor(
+      'presence_snapshot',
+      (p) => p.online.some((u) => u.username === 'alice') && p.online.some((u) => u.username === 'bob')
+    );
+    assert.equal(bobPresence.online.length, 2);
+
+    // 3. Create 2-Step room, Direct Invite Bob, Join, Lobby Move, Emote, Modifier Vote
+    const createAck = await wsAlice.emit(
+      'create_room',
+      { name: 'Test Shaft', isPrivate: false, memoryDepth: 2 },
+      true
+    );
+    assert.equal(createAck.ok, true);
+    const roomCode = createAck.room.code;
+    assert.equal(roomCode.length, 6);
+
+    const invAck = await wsAlice.emit(
+      'send_invite',
+      { targetUserId: regBob.body.user.id, roomCode },
+      true
+    );
+    assert.equal(invAck.ok, true);
+
+    const inviteToast = await wsBob.waitFor('room_invite', (i) => i.roomCode === roomCode);
+    assert.equal(inviteToast.fromUsername, 'alice');
+
+    const joinAck = await wsBob.emit('join_room', { roomCode }, true);
+    assert.equal(joinAck.ok, true);
+    assert.equal(joinAck.room.members.length, 2);
+
+    wsAlice.emit('lobby_move', { dir: 'E' });
+    wsAlice.emit('lobby_emote', { emote: '⚡' });
+    const emoteEv = await wsBob.waitFor('player_emote', (e) => e.username === 'alice');
+    assert.equal(emoteEv.emote, '⚡');
+
+    const voteAck = await wsAlice.emit('lobby_vote_modifier', { modifierId: 'rich_vein' }, true);
+    assert.equal(voteAck.ok, true);
+    assert.equal(voteAck.room.modifierVotes.rich_vein, 1);
+    const votedRoom = await wsBob.waitFor(
+      'room_state',
+      (r) => r.modifierVotes && r.modifierVotes.rich_vein === 1
+    );
+    assert.equal(votedRoom.modifierVotes.rich_vein, 1);
+
+    // 4. @mention chat tagging
+    const chatAck = await wsAlice.emit('chat_message', { text: 'Heads up @bob move carefully' }, true);
+    assert.equal(chatAck.ok, true);
+    const bobChat = await wsBob.waitFor('chat_message', (m) => m.username === 'alice');
+    assert.ok(bobChat.mentions.includes(regBob.body.user.id));
+
+    // 5. Launch match: 1-step violation on Bob + ghost decoy/ping + 2-step safe vs violation on Alice
+    wsAlice.clearEvent('match_started');
+    wsBob.clearEvent('match_started');
+    const startAck = await wsAlice.emit('start_match', undefined, true);
+    assert.equal(startAck.ok, true);
+
+    await wsAlice.waitFor('match_started');
+    await wsBob.waitFor('match_started');
+
+    // Bob performs N -> N (immediate repeat -> predator strike!)
+    const bobM1 = await wsBob.emit('player_move', { dir: 'N' }, true);
+    assert.equal(bobM1.ok, true);
+    assert.equal(bobM1.eliminated, false);
+
+    await new Promise((r) => setTimeout(r, 100));
+    const bobM2 = await wsBob.emit('player_move', { dir: 'N' }, true);
+    assert.equal(bobM2.eliminated, true);
+
+    const strikeBob = await wsAlice.waitFor(
+      'predator_strike',
+      (ev) => ev.username === 'bob'
+    );
+    assert.equal(strikeBob.reason, 'immediate_repeat');
+
+    // Ghost Bob drops decoy vibration & preset ping
+    const decoyAck = await wsBob.emit('spectator_decoy', { x: 4, y: 4 }, true);
+    assert.equal(decoyAck.ok, true);
+    const decoyEv = await wsAlice.waitFor('decoy_vibration', (d) => d.byUsername === 'bob');
+    assert.equal(decoyEv.x, 4);
+
+    const pingAck = await wsBob.emit('spectator_ping', { x: 5, y: 5, presetId: 'portal' }, true);
+    assert.equal(pingAck.ok, true);
+    const pingEv = await wsAlice.waitFor('spectator_ping_event', (p) => p.byUsername === 'bob');
+    assert.equal(pingEv.label, 'Portal This Way!');
+
+    // Alice performs non-repeating alternating path E -> W -> E -> S inside guaranteed open spawn zone
+    for (const dir of ['E', 'W', 'E', 'S']) {
+      await new Promise((r) => setTimeout(r, 100));
+      const res = await wsAlice.emit('player_move', { dir }, true);
+      assert.equal(res.ok, true);
+      assert.equal(res.eliminated, false);
+    }
+
+    // Return to lobby & run second match to test 2-step sequence violation E -> W -> E -> W on Alice
+    const retAck = await wsAlice.emit('return_to_lobby', undefined, true);
+    assert.equal(retAck.ok, true);
+    await wsBob.waitFor('returned_to_lobby');
+
+    wsAlice.clearEvent('match_started');
+    wsBob.clearEvent('match_started');
+    await wsAlice.emit('start_match', undefined, true);
+    await wsAlice.waitFor('match_started');
+    await wsBob.waitFor('match_started');
+
+    for (const dir of ['E', 'W', 'E']) {
+      await new Promise((r) => setTimeout(r, 100));
+      const r = await wsAlice.emit('player_move', { dir }, true);
+      assert.equal(r.eliminated, false);
+    }
+    await new Promise((r) => setTimeout(r, 100));
+    const seqStrikeRes = await wsAlice.emit('player_move', { dir: 'W' }, true);
+    assert.equal(seqStrikeRes.eliminated, true);
+
+    const seqStrikeEv = await wsBob.waitFor(
+      'predator_strike',
+      (ev) => ev.username === 'alice'
+    );
+    assert.equal(seqStrikeEv.reason, 'sequence_repeat');
+
+    // Bob performs N -> N in round 2 so both players resolve and match_ended triggers SQLite persistence
+    await wsBob.emit('player_move', { dir: 'N' }, true);
+    await new Promise((r) => setTimeout(r, 100));
+    await wsBob.emit('player_move', { dir: 'N' }, true);
+    const endedEv = await wsBob.waitFor('match_ended');
+    assert.equal(endedEv.reason, 'all_resolved');
+
+    const lbRes = await apiJson(baseUrl, '/api/leaderboard');
+    assert.equal(lbRes.status, 200);
+    assert.ok(lbRes.body.leaderboard.some((u) => u.username === 'alice' && u.career_score > 0));
+    assert.ok(lbRes.body.recentMatches.length >= 1);
+
+    // 6. Explicit Sign Out marks Alice Offline immediately
+    wsBob.clearEvent('presence_snapshot');
+    const logoutRes = await apiJson(baseUrl, '/api/auth/logout', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${aliceToken}` },
+    });
+    assert.equal(logoutRes.status, 200);
+
+    const afterLogoutPresence = await wsBob.waitFor(
+      'presence_snapshot',
+      (p) => p.offline.some((u) => u.username === 'alice')
+    );
+    assert.ok(afterLogoutPresence.offline.some((u) => u.username === 'alice'));
+
+    wsAlice.close();
+    wsBob.close();
+    console.log('ALL INTRANET INTEGRATION TESTS PASSED');
+  } finally {
+    await new Promise((r) => setTimeout(r, 60));
+    await new Promise((resolve) => httpServer.close(resolve));
+    db.closeDb();
+  }
+}
+
+run().catch((err) => {
+  console.error('TEST FAILED:', err);
+  process.exit(1);
+});

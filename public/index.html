@@ -1,0 +1,376 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Echoes Beneath — Intranet Stealth-Puzzle Multiplayer</title>
+  <meta name="description" content="Self-hosted intranet multiplayer stealth-puzzle game. Navigate the cavern without repeating movement patterns." />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 28 28'%3E%3Crect x='2' y='2' width='24' height='24' rx='6' fill='%23171e27' stroke='%23f59e0b' stroke-width='2'/%3E%3Cpath d='M7 19L14 8L21 19' stroke='%23f59e0b' stroke-width='2.4' fill='none' stroke-linecap='round'/%3E%3Ccircle cx='14' cy='18' r='2.4' fill='%2314b8a6'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="./style.css" />
+</head>
+<body>
+  <div class="grain-layer" aria-hidden="true"></div>
+
+  <!-- Top Intranet Command Bar -->
+  <header class="topbar" id="topbar">
+    <div class="topbar-brand">
+      <div class="brand-mark" aria-hidden="true">
+        <svg width="26" height="26" viewBox="0 0 28 28" fill="none">
+          <rect x="2" y="2" width="24" height="24" rx="6" fill="#171e27" stroke="#f59e0b" stroke-width="1.8"/>
+          <path d="M7 19 L14 8 L21 19" stroke="#f59e0b" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+          <circle cx="14" cy="18" r="2.2" fill="#14b8a6"/>
+        </svg>
+      </div>
+      <div>
+        <h1>Echoes Beneath</h1>
+        <p class="brand-sub">Intranet Seismic Puzzle &middot; Never Repeat Yourself</p>
+      </div>
+    </div>
+
+    <div class="topbar-status">
+      <span id="connection-pill" class="status-pill status-pill--offline">Offline</span>
+    </div>
+
+    <div class="topbar-profile" id="topbar-profile" hidden>
+      <div class="profile-chip">
+        <span id="profile-avatar-slot" class="avatar-slot"></span>
+        <div class="profile-meta">
+          <span id="profile-username" class="profile-name">Operative</span>
+          <span id="profile-career-score" class="profile-score">0 pts &middot; 0 wins</span>
+        </div>
+      </div>
+      <button type="button" id="btn-change-avatar" class="btn btn-secondary btn-sm">Change Avatar</button>
+      <button type="button" id="btn-toggle-idle" class="btn btn-secondary btn-sm" title="Toggle Idle presence status">Go Idle</button>
+      <button type="button" id="btn-toggle-audio" class="btn btn-secondary btn-sm" aria-pressed="false">Audio: On</button>
+      <button type="button" id="btn-sign-out" class="btn btn-danger btn-sm">Sign Out</button>
+    </div>
+  </header>
+
+  <!-- Main 3-Column Intranet Workspace -->
+  <main class="workspace" id="workspace">
+    <!-- Left Sidebar: Live Online / Offline Coworkers -->
+    <aside class="panel presence-panel" id="presence-panel" aria-label="Coworker Presence">
+      <div class="panel-header">
+        <h2>Coworkers</h2>
+        <span class="badge-group">
+          <span class="count-badge count-badge--online" id="online-count">0 Online</span>
+          <span class="count-badge count-badge--offline" id="offline-count">0 Offline</span>
+        </span>
+      </div>
+
+      <div class="presence-scroll">
+        <section class="presence-section">
+          <h3 class="section-label">
+            <span class="dot dot--online" aria-hidden="true"></span>
+            Online Now
+          </h3>
+          <ul class="presence-list" id="online-users-list"></ul>
+        </section>
+
+        <section class="presence-section">
+          <h3 class="section-label">
+            <span class="dot dot--offline" aria-hidden="true"></span>
+            Offline
+          </h3>
+          <ul class="presence-list" id="offline-users-list"></ul>
+        </section>
+      </div>
+    </aside>
+
+    <!-- Center Stage: Room Browser OR Active Lobby / Cavern Match -->
+    <section class="panel stage-panel" id="stage-panel" aria-label="Expedition Stage">
+      <!-- View A: Room Browser -->
+      <div class="room-browser" id="room-browser-view">
+        <div class="browser-hero">
+          <div class="browser-hero-text">
+            <h2>Deployment Console</h2>
+            <p>
+              Launch a private or office-wide cavern run, or join a coworker&rsquo;s 6-character Room Code.
+              Move with <strong>WASD</strong> or <strong>Arrow Keys</strong> &mdash; never repeat a step pattern.
+            </p>
+          </div>
+          <div class="join-code-box">
+            <label for="join-code-input" class="sr-only">6-character room code</label>
+            <input
+              id="join-code-input"
+              type="text"
+              maxlength="6"
+              placeholder="ROOM CODE"
+              autocomplete="off"
+              spellcheck="false"
+            />
+            <button type="button" id="btn-join-code" class="btn btn-primary">Join Code</button>
+          </div>
+        </div>
+
+        <div class="browser-grid">
+          <!-- Create Room Card -->
+          <form class="surface-card create-room-card" id="create-room-form">
+            <h3>Create Expedition Room</h3>
+            <div class="field-group">
+              <label for="room-name-input">Room Name</label>
+              <input
+                id="room-name-input"
+                type="text"
+                maxlength="32"
+                placeholder="e.g. Level 4 Shaft"
+                autocomplete="off"
+              />
+            </div>
+
+            <div class="field-group">
+              <span class="field-label">Visibility</span>
+              <div class="segmented-control" role="radiogroup" aria-label="Room Visibility">
+                <button type="button" id="room-visibility-public" class="seg-btn is-active" data-private="0">Public</button>
+                <button type="button" id="room-visibility-private" class="seg-btn" data-private="1">Private</button>
+              </div>
+            </div>
+
+            <div class="field-group">
+              <span class="field-label">Predator Memory Depth</span>
+              <div class="segmented-control" role="radiogroup" aria-label="Predator Memory Depth">
+                <button type="button" id="room-depth-1" class="seg-btn is-active" data-depth="1">1-Step (No A&rarr;A)</button>
+                <button type="button" id="room-depth-2" class="seg-btn" data-depth="2">2-Step (No A,B&rarr;A,B)</button>
+              </div>
+              <p class="field-hint" id="depth-hint">
+                1-Step: Predator strikes if you immediately repeat the same direction twice.
+              </p>
+            </div>
+
+            <button type="submit" id="btn-create-room" class="btn btn-primary btn-block">Create Room &amp; Enter Lobby</button>
+          </form>
+
+          <!-- Live Public Rooms Directory -->
+          <div class="surface-card public-rooms-card">
+            <div class="card-head">
+              <h3>Active Public Rooms</h3>
+              <button type="button" id="btn-refresh-rooms" class="btn btn-secondary btn-xs">Refresh</button>
+            </div>
+            <div class="public-rooms-list" id="public-rooms-list">
+              <p class="empty-state">No public rooms open yet. Create one to start.</p>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- View B: Active Room (Lobby Sandbox OR Subterranean Match) -->
+      <div class="room-arena" id="room-arena-view" hidden>
+        <div class="arena-header">
+          <div class="arena-title-group">
+            <h2 id="arena-room-name">Expedition Room</h2>
+            <span class="code-pill" id="arena-room-code">------</span>
+            <span class="meta-pill" id="arena-depth-badge">1-Step Memory</span>
+            <span class="meta-pill" id="arena-visibility-badge">Public</span>
+          </div>
+          <div class="arena-actions">
+            <button type="button" id="btn-copy-link" class="btn btn-secondary btn-sm">Copy Intranet Link</button>
+            <button type="button" id="btn-start-match" class="btn btn-primary btn-sm" hidden>Launch Expedition</button>
+            <button type="button" id="btn-return-lobby" class="btn btn-primary btn-sm" hidden>Return to Lobby</button>
+            <button type="button" id="btn-leave-room" class="btn btn-secondary btn-sm">Leave Room</button>
+          </div>
+        </div>
+
+        <!-- Match Telemetry Strip -->
+        <div class="match-hud" id="match-hud">
+          <div class="hud-item">
+            <span class="hud-label">Phase</span>
+            <span class="hud-value" id="hud-phase">Lobby Sandbox</span>
+          </div>
+          <div class="hud-item">
+            <span class="hud-label">Timer</span>
+            <span class="hud-value tabular" id="match-timer">02:00</span>
+          </div>
+          <div class="hud-item">
+            <span class="hud-label">Status</span>
+            <span class="hud-value" id="player-status-badge">Ready</span>
+          </div>
+          <div class="hud-item">
+            <span class="hud-label">Streak</span>
+            <span class="hud-value tabular" id="player-streak">0</span>
+          </div>
+          <div class="hud-item hud-item--trail">
+            <span class="hud-label">Recent Rhythm</span>
+            <span class="hud-value mono" id="move-history-trail">&mdash;</span>
+          </div>
+        </div>
+
+        <!-- Canvas Viewport -->
+        <div class="canvas-stage" id="canvas-stage">
+          <canvas id="game-canvas" width="912" height="624"></canvas>
+
+          <!-- Touch / On-screen directional pad for mobile or mouse users -->
+          <div class="dpad-overlay" id="dpad-overlay" aria-label="Directional Controls">
+            <button type="button" class="dpad-btn dpad-n" data-dir="N" aria-label="Move North">&uarr;</button>
+            <button type="button" class="dpad-btn dpad-w" data-dir="W" aria-label="Move West">&larr;</button>
+            <button type="button" class="dpad-btn dpad-s" data-dir="S" aria-label="Move South">&darr;</button>
+            <button type="button" class="dpad-btn dpad-e" data-dir="E" aria-label="Move East">&rarr;</button>
+          </div>
+
+          <!-- Match Ended Banner -->
+          <div class="match-results-banner" id="match-results-banner" hidden>
+            <div class="results-card">
+              <h3 id="results-headline">Expedition Complete</h3>
+              <p id="results-subtext">Career scores recorded to office ledger.</p>
+              <div id="results-podium" class="results-podium"></div>
+              <div class="results-actions">
+                <button type="button" id="btn-results-lobby" class="btn btn-primary">Back to Lobby Sandbox</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Lobby Controls: Emotes + Modifier Voting -->
+        <div class="lobby-controls" id="lobby-controls">
+          <div class="emote-bar" aria-label="Lobby Reactions">
+            <span class="strip-label">Emotes</span>
+            <div class="emote-buttons" id="emote-buttons">
+              <button type="button" class="emote-btn" data-emote="👋">👋</button>
+              <button type="button" class="emote-btn" data-emote="⚡">⚡</button>
+              <button type="button" class="emote-btn" data-emote="👀">👀</button>
+              <button type="button" class="emote-btn" data-emote="💎">💎</button>
+              <button type="button" class="emote-btn" data-emote="💀">💀</button>
+              <button type="button" class="emote-btn" data-emote="🔥">🔥</button>
+              <button type="button" class="emote-btn" data-emote="🤫">🤫</button>
+              <button type="button" class="emote-btn" data-emote="🏃">🏃</button>
+            </div>
+          </div>
+
+          <div class="modifiers-bar">
+            <span class="strip-label">Vote Map Modifiers</span>
+            <div class="modifier-grid" id="modifier-votes-grid"></div>
+          </div>
+        </div>
+
+        <!-- Ghost Spectator Controls (visible when eliminated during match) -->
+        <div class="ghost-controls" id="ghost-controls" hidden>
+          <div class="ghost-banner">
+            <strong>Ghost Spectator Mode:</strong> Click any cavern tile to drop a decoy floor tremor, or trigger an acoustic ping:
+          </div>
+          <div class="ghost-ping-buttons">
+            <button type="button" class="btn btn-secondary btn-xs" id="btn-ping-tremor" data-preset="tremor">Tremor Nearby?</button>
+            <button type="button" class="btn btn-secondary btn-xs" id="btn-ping-portal" data-preset="portal">Portal This Way!</button>
+            <button type="button" class="btn btn-secondary btn-xs" id="btn-ping-rhythm" data-preset="rhythm">Watch Your Rhythm!</button>
+            <button type="button" class="btn btn-secondary btn-xs" id="btn-ping-footsteps" data-preset="footsteps">Footsteps Below...</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Right Panel: Scoreboard & @Mention Comms -->
+    <aside class="panel comms-panel" id="comms-panel" aria-label="Leaderboard and Chat">
+      <!-- Scoreboard Tabs -->
+      <div class="scoreboard-box">
+        <div class="tab-bar" role="tablist">
+          <button type="button" id="tab-room-scores" class="tab-btn is-active" role="tab" aria-selected="true">Current Room</button>
+          <button type="button" id="tab-office-leaderboard" class="tab-btn" role="tab" aria-selected="false">All-Time Office</button>
+        </div>
+
+        <div class="scoreboard-scroll" id="room-scores-pane">
+          <ul class="score-list" id="room-scores-list">
+            <li class="empty-state">Join or create a room to track live scores.</li>
+          </ul>
+        </div>
+
+        <div class="scoreboard-scroll" id="office-leaderboard-pane" hidden>
+          <ul class="score-list" id="office-leaderboard-list"></ul>
+        </div>
+      </div>
+
+      <!-- Comms Chat with @Mention Autocomplete -->
+      <div class="chat-box">
+        <div class="panel-header chat-header">
+          <h2 id="chat-scope-title">Office Lounge Comms</h2>
+          <span class="hint-tag">Type @ to mention</span>
+        </div>
+
+        <div class="chat-feed" id="chat-feed" aria-live="polite"></div>
+
+        <form class="chat-form" id="chat-form" autocomplete="off">
+          <div class="mention-popup" id="mention-popup" hidden role="listbox" aria-label="Mention coworker"></div>
+          <input
+            id="chat-input"
+            type="text"
+            maxlength="280"
+            placeholder="Message coworkers (@username)..."
+            aria-label="Chat message"
+          />
+          <button type="submit" id="btn-send-chat" class="btn btn-primary btn-sm">Send</button>
+        </form>
+      </div>
+    </aside>
+  </main>
+
+  <!-- Self-Contained Auth Modal (Sign In / Register + Avatar Picker) -->
+  <div class="modal-backdrop" id="auth-modal" role="dialog" aria-modal="true" aria-labelledby="auth-modal-title">
+    <div class="modal-card auth-card">
+      <div class="auth-header">
+        <h2 id="auth-modal-title">Echoes Beneath</h2>
+        <p>Self-Hosted Intranet Operative Sign-In &mdash; 100% Local LAN Persistence</p>
+      </div>
+
+      <div class="invite-banner" id="auth-invite-banner" hidden>
+        You were invited to room <strong id="auth-invite-code">------</strong>. Sign in to join automatically.
+      </div>
+
+      <div class="tab-bar auth-tabs" role="tablist">
+        <button type="button" id="tab-signin" class="tab-btn is-active" role="tab" aria-selected="true">Sign In</button>
+        <button type="button" id="tab-register" class="tab-btn" role="tab" aria-selected="false">Create Account</button>
+      </div>
+
+      <form id="auth-form" class="auth-form">
+        <div class="field-group">
+          <label for="auth-username">Coworker Callsign</label>
+          <input
+            id="auth-username"
+            type="text"
+            minlength="2"
+            maxlength="20"
+            required
+            autocomplete="username"
+            placeholder="e.g. alex_m"
+          />
+        </div>
+
+        <div class="field-group">
+          <label for="auth-password">Password</label>
+          <input
+            id="auth-password"
+            type="password"
+            minlength="4"
+            maxlength="128"
+            required
+            autocomplete="current-password"
+            placeholder="Minimum 4 characters"
+          />
+        </div>
+
+        <div class="field-group" id="auth-avatar-section" hidden>
+          <span class="field-label">Select Subterranean Avatar</span>
+          <div class="avatar-picker-grid" id="auth-avatar-grid"></div>
+        </div>
+
+        <p class="form-error" id="auth-error" hidden></p>
+
+        <button type="submit" id="auth-submit-btn" class="btn btn-primary btn-block">Sign In to Intranet</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- Avatar Swapper Modal -->
+  <div class="modal-backdrop" id="avatar-modal" hidden role="dialog" aria-modal="true" aria-labelledby="avatar-modal-title">
+    <div class="modal-card avatar-swap-card">
+      <div class="card-head">
+        <h2 id="avatar-modal-title">Swap Operative Avatar</h2>
+        <button type="button" id="btn-close-avatar-modal" class="btn btn-secondary btn-xs">Close</button>
+      </div>
+      <div class="avatar-picker-grid" id="swap-avatar-grid"></div>
+    </div>
+  </div>
+
+  <!-- Live Invite & Event Toast Stack -->
+  <div class="toast-container" id="toast-container" aria-live="polite"></div>
+
+  <script src="./socket.io/socket.io.js"></script>
+  <script type="module" src="./game.js"></script>
+</body>
+</html>
