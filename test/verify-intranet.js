@@ -18,6 +18,7 @@ for (const suffix of ['', '-wal', '-shm']) {
 process.env.DB_PATH = SCRATCH_DB;
 process.env.PORT = '3099';
 
+const { driverInfo } = require('../lib/intranet-compat');
 const { startServer, checkMoveViolation } = require('../server');
 const db = require('../db');
 
@@ -181,6 +182,85 @@ function createWsTestClient(baseUrl, token) {
   });
 }
 
+function createSocketIoTestClient(ioClient, baseUrl, token) {
+  return new Promise((resolve, reject) => {
+    const socket = ioClient(baseUrl, {
+      auth: { token },
+      transports: ['websocket'],
+      reconnection: false,
+    });
+    const eventQueues = new Map();
+    const waiters = [];
+
+    socket.onAny((event, payload) => {
+      for (let i = 0; i < waiters.length; i += 1) {
+        const w = waiters[i];
+        if (w.name === event && (!w.predicate || w.predicate(payload))) {
+          waiters.splice(i, 1);
+          clearTimeout(w.timer);
+          w.resolve(payload);
+          return;
+        }
+      }
+      if (!eventQueues.has(event)) eventQueues.set(event, []);
+      eventQueues.get(event).push(payload);
+    });
+
+    const client = {
+      get sid() {
+        return socket.id;
+      },
+      emit(event, data, withAck = false) {
+        if (!withAck) {
+          if (data !== undefined) socket.emit(event, data);
+          else socket.emit(event);
+          return Promise.resolve();
+        }
+        return new Promise((resAck) => {
+          if (data !== undefined) socket.emit(event, data, resAck);
+          else socket.emit(event, resAck);
+        });
+      },
+      waitFor(event, predicate, timeoutMs = 4000) {
+        const q = eventQueues.get(event);
+        if (q && q.length > 0) {
+          for (let i = 0; i < q.length; i += 1) {
+            if (!predicate || predicate(q[i])) {
+              const match = q.splice(i, 1)[0];
+              return Promise.resolve(match);
+            }
+          }
+        }
+        return new Promise((resWait, rejWait) => {
+          const timer = setTimeout(() => {
+            const idx = waiters.findIndex((w) => w.resolve === resWait);
+            if (idx >= 0) waiters.splice(idx, 1);
+            rejWait(new Error(`Timed out waiting for event "${event}"`));
+          }, timeoutMs);
+          waiters.push({ name: event, predicate, resolve: resWait, timer });
+        });
+      },
+      clearEvent(event) {
+        eventQueues.delete(event);
+      },
+      close() {
+        socket.disconnect();
+      },
+    };
+
+    socket.once('connect', () => resolve(client));
+    socket.once('connect_error', reject);
+  });
+}
+
+function connectTestClient(baseUrl, token) {
+  if (driverInfo.realtime === 'socket.io') {
+    const { io: ioClient } = require('socket.io-client');
+    return createSocketIoTestClient(ioClient, baseUrl, token);
+  }
+  return createWsTestClient(baseUrl, token);
+}
+
 async function apiJson(baseUrl, pathName, options = {}) {
   const resp = await fetch(`${baseUrl}${pathName}`, {
     ...options,
@@ -256,8 +336,8 @@ async function run() {
     assert.equal(meRes.body.user.avatar_id, 'sonar');
 
     // 2. Connect both WebSocket clients and verify Online presence
-    const wsAlice = await createWsTestClient(baseUrl, aliceToken);
-    const wsBob = await createWsTestClient(baseUrl, bobToken);
+    const wsAlice = await connectTestClient(baseUrl, aliceToken);
+    const wsBob = await connectTestClient(baseUrl, bobToken);
 
     const bobPresence = await wsBob.waitFor(
       'presence_snapshot',
