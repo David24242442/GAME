@@ -66,17 +66,41 @@ try {
   $httpdText = [System.IO.File]::ReadAllText($httpdConf)
 
   $requiredDirectives = @(
-    @{ Pattern = '^[ \t]*#?[ \t]*(LoadModule[ \t]+proxy_module[ \t]+modules/mod_proxy\.so)[ \t]*$'; Line = 'LoadModule proxy_module modules/mod_proxy.so' },
-    @{ Pattern = '^[ \t]*#?[ \t]*(LoadModule[ \t]+proxy_http_module[ \t]+modules/mod_proxy_http\.so)[ \t]*$'; Line = 'LoadModule proxy_http_module modules/mod_proxy_http.so' },
-    @{ Pattern = '^[ \t]*#?[ \t]*(LoadModule[ \t]+proxy_wstunnel_module[ \t]+modules/mod_proxy_wstunnel\.so)[ \t]*$'; Line = 'LoadModule proxy_wstunnel_module modules/mod_proxy_wstunnel.so' },
-    @{ Pattern = '^[ \t]*#?[ \t]*(LoadModule[ \t]+rewrite_module[ \t]+modules/mod_rewrite\.so)[ \t]*$'; Line = 'LoadModule rewrite_module modules/mod_rewrite.so' },
-    @{ Pattern = '^[ \t]*#?[ \t]*(Include[ \t]+conf/extra/httpd-vhosts\.conf)[ \t]*$'; Line = 'Include conf/extra/httpd-vhosts.conf' }
+    @{
+      ActivePattern = '^[ \t]*LoadModule[ \t]+proxy_module[ \t]+modules/mod_proxy\.so\b';
+      CommentPattern = '^[ \t]*#[ \t]*LoadModule[ \t]+proxy_module[ \t]+modules/mod_proxy\.so[^\r\n]*$';
+      Line = 'LoadModule proxy_module modules/mod_proxy.so'
+    },
+    @{
+      ActivePattern = '^[ \t]*LoadModule[ \t]+proxy_http_module[ \t]+modules/mod_proxy_http\.so\b';
+      CommentPattern = '^[ \t]*#[ \t]*LoadModule[ \t]+proxy_http_module[ \t]+modules/mod_proxy_http\.so[^\r\n]*$';
+      Line = 'LoadModule proxy_http_module modules/mod_proxy_http.so'
+    },
+    @{
+      ActivePattern = '^[ \t]*LoadModule[ \t]+proxy_wstunnel_module[ \t]+modules/mod_proxy_wstunnel\.so\b';
+      CommentPattern = '^[ \t]*#[ \t]*LoadModule[ \t]+proxy_wstunnel_module[ \t]+modules/mod_proxy_wstunnel\.so[^\r\n]*$';
+      Line = 'LoadModule proxy_wstunnel_module modules/mod_proxy_wstunnel.so'
+    },
+    @{
+      ActivePattern = '^[ \t]*LoadModule[ \t]+rewrite_module[ \t]+modules/mod_rewrite\.so\b';
+      CommentPattern = '^[ \t]*#[ \t]*LoadModule[ \t]+rewrite_module[ \t]+modules/mod_rewrite\.so[^\r\n]*$';
+      Line = 'LoadModule rewrite_module modules/mod_rewrite.so'
+    },
+    @{
+      ActivePattern = '^[ \t]*Include[ \t]+conf/extra/httpd-vhosts\.conf\b';
+      CommentPattern = '^[ \t]*#[ \t]*Include[ \t]+conf/extra/httpd-vhosts\.conf[^\r\n]*$';
+      Line = 'Include conf/extra/httpd-vhosts.conf'
+    }
   )
 
   foreach ($item in $requiredDirectives) {
-    $rx = New-Object System.Text.RegularExpressions.Regex($item.Pattern, [System.Text.RegularExpressions.RegexOptions]::Multiline)
-    if ($rx.IsMatch($httpdText)) {
-      $httpdText = $rx.Replace($httpdText, $item.Line)
+    $activeRx = New-Object System.Text.RegularExpressions.Regex($item.ActivePattern, [System.Text.RegularExpressions.RegexOptions]::Multiline)
+    if ($activeRx.IsMatch($httpdText)) {
+      continue
+    }
+    $commentRx = New-Object System.Text.RegularExpressions.Regex($item.CommentPattern, [System.Text.RegularExpressions.RegexOptions]::Multiline)
+    if ($commentRx.IsMatch($httpdText)) {
+      $httpdText = $commentRx.Replace($httpdText, $item.Line, 1)
     } else {
       $httpdText = $httpdText.TrimEnd() + "`r`n" + $item.Line + "`r`n"
     }
@@ -150,9 +174,19 @@ $endTag
   [System.IO.File]::WriteAllText($vhostsConf, $vhostsText, $utf8NoBom)
   Write-Host "[3/6] Added VirtualHost *:$listenPort block to httpd-vhosts.conf"
 
-  $syntaxOut = & $httpdExe -t 2>&1
-  if ($LASTEXITCODE -ne 0) {
-    throw "Apache config syntax check failed:`n$($syntaxOut -join "`n")"
+  $psi = New-Object System.Diagnostics.ProcessStartInfo
+  $psi.FileName = $httpdExe
+  $psi.Arguments = '-t'
+  $psi.UseShellExecute = $false
+  $psi.RedirectStandardOutput = $true
+  $psi.RedirectStandardError = $true
+  $psi.CreateNoWindow = $true
+  $proc = [System.Diagnostics.Process]::Start($psi)
+  $stdout = $proc.StandardOutput.ReadToEnd()
+  $stderr = $proc.StandardError.ReadToEnd()
+  $proc.WaitForExit()
+  if ($proc.ExitCode -ne 0) {
+    throw "Apache config syntax check failed (exit $($proc.ExitCode)):`n$stdout`n$stderr"
   }
   Write-Host "[4/6] Apache config check passed (Syntax OK)"
 } catch {
@@ -163,8 +197,11 @@ $endTag
 }
 
 $ruleName = "Echoes Beneath XAMPP HTTP (TCP $listenPort)"
-netsh advfirewall firewall delete rule name="$ruleName" >$null 2>&1
-netsh advfirewall firewall add rule name="$ruleName" dir=in action=allow protocol=TCP localport=$listenPort profile=private,domain >$null
+$prevEap = $ErrorActionPreference
+$ErrorActionPreference = 'Continue'
+& netsh advfirewall firewall delete rule name="$ruleName" *> $null
+& netsh advfirewall firewall add rule name="$ruleName" dir=in action=allow protocol=TCP localport=$listenPort profile=private,domain *> $null
+$ErrorActionPreference = $prevEap
 Write-Host "[5/6] Opened Windows Firewall TCP port $listenPort (Private/Domain)"
 
 $nodeCmd = Get-Command node -ErrorAction SilentlyContinue
