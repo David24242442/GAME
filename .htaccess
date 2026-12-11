@@ -1,6 +1,6 @@
 # Echoes Beneath — Apache / XAMPP Security Guard
 # Prevents Apache from indexing or serving backend source, configs, or SQLite DB files
-# if this directory sits under XAMPP's DocumentRoot (e.g. D:\Users\USER\Workspaces\htdocs\GAME).
+# if this directory sits under XAMPP's DocumentRoot (e.g. C:\xampp\htdocs\GAME).
 
 Options -Indexes
 
