@@ -20,7 +20,7 @@ process.env.DB_PATH = SCRATCH_DB;
 process.env.PORT = '3099';
 
 const { driverInfo } = require('../lib/intranet-compat');
-const { startServer, checkMoveViolation } = require('../server');
+const { startServer, checkMoveViolation, _rooms } = require('../server');
 const db = require('../db');
 
 // Minimal pure-Node RFC 6455 WebSocket test client speaking the /socket.io compat protocol
@@ -349,7 +349,7 @@ async function run() {
     // 3. Create 2-Step room, Direct Invite Bob, Join, Lobby Move, Emote, Modifier Vote
     const createAck = await wsAlice.emit(
       'create_room',
-      { name: 'Test Shaft', isPrivate: false, memoryDepth: 2 },
+      { name: 'Test Shaft', isPrivate: false, memoryDepth: 2, startingLives: 1 },
       true
     );
     assert.equal(createAck.ok, true);
@@ -398,6 +398,15 @@ async function run() {
 
     await wsAlice.waitFor('match_started');
     await wsBob.waitFor('match_started');
+    {
+      const r1 = _rooms.get(roomCode);
+      r1.match.movers = [];
+      r1.match.hazards = [];
+      r1.match.map.items = [];
+      r1.match.map.powerups = [];
+      r1.match.map.grid[5][4] = 0;
+      r1.match.hazardGraceUntil = Date.now() + 60000;
+    }
 
     // Bob performs N -> N (immediate repeat -> predator strike!)
     const bobM1 = await wsBob.emit('player_move', { dir: 'N' }, true);
@@ -452,6 +461,14 @@ async function run() {
     await wsAlice.emit('start_match', undefined, true);
     await wsAlice.waitFor('match_started');
     await wsBob.waitFor('match_started');
+    {
+      const r2 = _rooms.get(roomCode);
+      r2.match.movers = [];
+      r2.match.hazards = [];
+      r2.match.map.items = [];
+      r2.match.map.powerups = [];
+      r2.match.hazardGraceUntil = Date.now() + 60000;
+    }
 
     for (const dir of ['E', 'W', 'E']) {
       await new Promise((r) => setTimeout(r, 100));
@@ -492,7 +509,7 @@ async function run() {
     // 7. Stay-Still Sinkhole Swallow (custom maxDwellMs: 450ms)
     const swallowRoom = await wsAlice.emit(
       'create_room',
-      { name: 'Swallow Pit', memoryDepth: 1, maxDwellMs: 450, requireKeys: false },
+      { name: 'Swallow Pit', memoryDepth: 1, maxDwellMs: 450, requireKeys: false, startingLives: 1 },
       true
     );
     assert.equal(swallowRoom.ok, true);
@@ -500,6 +517,12 @@ async function run() {
     wsAlice.clearEvent('player_swallowed');
     await wsAlice.emit('start_match', undefined, true);
     await wsAlice.waitFor('match_started');
+    {
+      const sr = _rooms.get(swallowRoom.room.code);
+      sr.match.movers = [];
+      sr.match.hazards = [];
+      sr.match.hazardGraceUntil = Date.now() + 60000;
+    }
     const swallowedEv = await wsAlice.waitFor(
       'player_swallowed',
       (ev) => ev.username === 'alice',
@@ -531,6 +554,12 @@ async function run() {
     await wsAlice.emit('start_match', undefined, true);
     const raceState = await wsAlice.waitFor('match_started');
     await wsBob.waitFor('match_started');
+    {
+      const rr = _rooms.get(raceRoom.room.code);
+      rr.match.movers = [];
+      rr.match.hazards = [];
+      rr.match.hazardGraceUntil = Date.now() + 60000;
+    }
 
     function findSafePortalPath(grid, start, memoryDepth) {
       const h = grid.length;
@@ -597,6 +626,230 @@ async function run() {
     const lv2Started = await wsAlice.waitFor('level_started');
     assert.equal(lv2Started.level, 2);
     assert.equal(lv2Started.levelName, 'Fractured Caverns');
+
+    // 8B. Armory Shop, 3-Hit Pulse Blaster, Ghost Revive, Stealth Cloak, Flash Dash, Guard vs Bomb
+    const catalogRes = await apiJson(baseUrl, '/api/shop/catalog');
+    assert.equal(catalogRes.status, 200);
+    assert.equal(catalogRes.body.catalog.length, 9);
+
+    const aliceId = loginAlice.body.user.id;
+    const bobId = regBob.body.user.id;
+    db.adjustUserCoinsAndInventory(aliceId, ({ coins, inventory }) => ({
+      coins: coins + 3000,
+      inventory,
+    }));
+    db.adjustUserCoinsAndInventory(bobId, ({ coins, inventory }) => ({
+      coins: coins + 3000,
+      inventory,
+    }));
+
+    // Test Armory Shop upgrade + charge purchase over Socket.io
+    const upgradeFlashAck = await wsAlice.emit(
+      'shop_buy',
+      { powerupId: 'flash', action: 'upgrade' },
+      true
+    );
+    assert.equal(upgradeFlashAck.ok, true);
+    assert.equal(upgradeFlashAck.user.inventory.tiers.flash, 2);
+    assert.equal(upgradeFlashAck.purchase.pricePaid, 220);
+
+    const buyBulletsAck = await wsAlice.emit(
+      'shop_buy',
+      { powerupId: 'bullets', action: 'charge' },
+      true
+    );
+    assert.equal(buyBulletsAck.ok, true);
+    assert.ok(buyBulletsAck.user.inventory.charges.bullets >= 12);
+
+    const buyBombAck = await wsAlice.emit(
+      'shop_buy',
+      { powerupId: 'bomb', action: 'charge' },
+      true
+    );
+    assert.equal(buyBombAck.ok, true);
+    assert.ok(buyBombAck.user.inventory.charges.bomb >= 2);
+
+    const buyGuardBobAck = await wsBob.emit(
+      'shop_buy',
+      { powerupId: 'guard', action: 'charge' },
+      true
+    );
+    assert.equal(buyGuardBobAck.ok, true);
+    assert.ok(buyGuardBobAck.user.inventory.charges.guard >= 2);
+
+    // Launch deterministic combat cavern with open floor corridor at y=4
+    const combatRoomAck = await wsAlice.emit(
+      'create_room',
+      {
+        name: 'Combat Cavern',
+        isPrivate: false,
+        memoryDepth: 1,
+        startingLives: 1,
+        maxDwellMs: 60000,
+        requireKeys: false,
+      },
+      true
+    );
+    assert.equal(combatRoomAck.ok, true);
+    const combatCode = combatRoomAck.room.code;
+    await wsBob.emit('join_room', { roomCode: combatCode }, true);
+
+    wsAlice.clearEvent('match_started');
+    wsBob.clearEvent('match_started');
+    await wsAlice.emit('start_match', undefined, true);
+    await wsAlice.waitFor('match_started');
+    await wsBob.waitFor('match_started');
+
+    const combatInternal = _rooms.get(combatCode);
+    combatInternal.match.movers = [];
+    combatInternal.match.hazards = [];
+    combatInternal.match.hazardGraceUntil = Date.now() + 60000;
+    for (let x = 2; x <= 10; x += 1) {
+      combatInternal.match.map.grid[3][x] = 0;
+      combatInternal.match.map.grid[4][x] = 0;
+      combatInternal.match.map.grid[5][x] = 0;
+    }
+    combatInternal.match.map.items = combatInternal.match.map.items.filter(
+      (it) => it.y < 3 || it.y > 5
+    );
+
+    const aliceP = combatInternal.match.players.get(aliceId);
+    const bobP = combatInternal.match.players.get(bobId);
+    aliceP.x = 3;
+    aliceP.y = 4;
+    aliceP.invulnUntil = 0;
+    aliceP.tileEnteredAt = Date.now() + 60000;
+    bobP.x = 5;
+    bobP.y = 4;
+    bobP.hp = 3;
+    bobP.lives = 1;
+    bobP.shields = 0;
+    bobP.guardUntil = 0;
+    bobP.invulnUntil = 0;
+    bobP.tileEnteredAt = Date.now() + 60000;
+
+    // 8B.1: 3-hit Pulse Blaster kill (3 -> 2 -> 1 -> Ghost)
+    wsBob.clearEvent('player_damaged');
+    wsBob.clearEvent('bullet_kill');
+    const shot1 = await wsAlice.emit('use_powerup', { powerupId: 'bullets', dir: 'E' }, true);
+    assert.equal(shot1.ok, true);
+    const dmg1 = await wsBob.waitFor('player_damaged', (e) => e.username === 'bob');
+    assert.equal(dmg1.hp, 2);
+
+    const shot2 = await wsAlice.emit('use_powerup', { powerupId: 'bullets', dir: 'E' }, true);
+    assert.equal(shot2.ok, true);
+    const dmg2 = await wsBob.waitFor('player_damaged', (e) => e.username === 'bob');
+    assert.equal(dmg2.hp, 1);
+
+    const shot3 = await wsAlice.emit('use_powerup', { powerupId: 'bullets', dir: 'E' }, true);
+    assert.equal(shot3.ok, true);
+    const killEv = await wsBob.waitFor('bullet_kill', (e) => e.username === 'bob');
+    assert.equal(killEv.byUsername, 'alice');
+    assert.equal(bobP.status, 'ghost');
+
+    // 8B.2: Ghost buys Revival Heart in Armory Shop & revives immediately
+    wsAlice.clearEvent('player_revived');
+    const ghostShopRevive = await wsBob.emit(
+      'shop_buy',
+      { powerupId: 'life', action: 'charge' },
+      true
+    );
+    assert.equal(ghostShopRevive.ok, true);
+    assert.equal(ghostShopRevive.revived, true);
+    const revivedEv = await wsAlice.waitFor('player_revived', (e) => e.username === 'bob');
+    assert.equal(revivedEv.username, 'bob');
+    assert.equal(bobP.status, 'alive');
+    assert.equal(bobP.hp, 3);
+
+    // 8B.3: Shadow Cloak hides rival coordinates (x=-1, y=-1, hiddenFromViewer=true)
+    bobP.x = 6;
+    bobP.y = 4;
+    bobP.invulnUntil = 0;
+    wsAlice.clearEvent('match_state');
+    wsBob.clearEvent('match_state');
+    const cloakAck = await wsBob.emit('use_powerup', { powerupId: 'invisible' }, true);
+    assert.equal(cloakAck.ok, true);
+    const aliceCloakView = await wsAlice.waitFor(
+      'match_state',
+      (ms) => ms.players.some((p) => p.username === 'bob' && p.hiddenFromViewer)
+    );
+    const bobHidden = aliceCloakView.players.find((p) => p.username === 'bob');
+    assert.equal(bobHidden.x, -1);
+    assert.equal(bobHidden.y, -1);
+
+    const bobSelfView = await wsBob.waitFor(
+      'match_state',
+      (ms) => ms.players.some((p) => p.username === 'bob' && p.isInvisible)
+    );
+    const bobVisibleSelf = bobSelfView.players.find((p) => p.username === 'bob');
+    assert.equal(bobVisibleSelf.x, 6);
+    assert.equal(bobVisibleSelf.y, 4);
+    assert.equal(bobVisibleSelf.hiddenFromViewer, false);
+    bobP.invisibleUntil = 0;
+
+    // 8B.4: Flash Dash + Click-to-Blink teleport
+    const flashAct = await wsAlice.emit('use_powerup', { powerupId: 'flash' }, true);
+    assert.equal(flashAct.ok, true);
+    const blinkAck = await wsAlice.emit('flash_dash_to', { x: 8, y: 4 }, true);
+    assert.equal(blinkAck.ok, true);
+    assert.equal(blinkAck.toX, 8);
+    assert.equal(blinkAck.toY, 4);
+    assert.equal(aliceP.x, 8);
+    aliceP.x = 3;
+    aliceP.y = 4;
+    aliceP.flashUntil = 0;
+
+    // 8B.5: Aegis Guard blocks thrown Seismic Bomb, unguarded second bomb blasts Bob to Ghost
+    bobP.x = 5;
+    bobP.y = 4;
+    bobP.invulnUntil = 0;
+    bobP.lives = 1;
+    bobP.hp = 3;
+    const guardAct = await wsBob.emit('use_powerup', { powerupId: 'guard' }, true);
+    assert.equal(guardAct.ok, true);
+    wsBob.clearEvent('guard_blocked');
+    wsBob.clearEvent('bomb_exploded');
+    const bombThrown1 = await wsAlice.emit(
+      'use_powerup',
+      { powerupId: 'bomb', mode: 'throw', tx: 5, ty: 4 },
+      true
+    );
+    assert.equal(bombThrown1.ok, true);
+    await wsBob.waitFor('guard_blocked', (g) => g.username === 'bob');
+    await wsBob.waitFor('bomb_exploded');
+    assert.equal(bobP.status, 'alive');
+
+    bobP.guardUntil = 0;
+    bobP.invulnUntil = 0;
+    bobP.shields = 0;
+    bobP.lives = 1;
+    bobP.hp = 3;
+    wsBob.clearEvent('bomb_hit');
+    wsBob.clearEvent('bomb_exploded');
+    const bombThrown2 = await wsAlice.emit(
+      'use_powerup',
+      { powerupId: 'bomb', mode: 'throw', tx: 5, ty: 4 },
+      true
+    );
+    assert.equal(bombThrown2.ok, true);
+    const bombHitEv = await wsBob.waitFor('bomb_hit', (e) => e.username === 'bob');
+    assert.equal(bombHitEv.username, 'bob');
+    assert.equal(bobP.status, 'ghost');
+
+    // 8B.6: Ghost clicks an unclaimed map Life Heart to revive at its tile
+    combatInternal.match.map.items.push({
+      id: 'it_test_heart',
+      type: 'life',
+      x: 4,
+      y: 4,
+      value: 1,
+      collected: false,
+    });
+    const claimAck = await wsBob.emit('ghost_claim_life', { x: 4, y: 4 }, true);
+    assert.equal(claimAck.ok, true);
+    assert.equal(bobP.status, 'alive');
+    assert.equal(bobP.x, 4);
+    assert.equal(bobP.y, 4);
 
     // 9. Explicit Sign Out marks Alice Offline immediately
     wsBob.clearEvent('presence_snapshot');

@@ -61,6 +61,12 @@ const state = {
   ghostClickMode: 'decoy', // 'decoy' | 'sky'
   isFullscreen: false,
 
+  // Economy, Armory Shop & Combat Loadout
+  shopCatalog: [],
+  userCoins: 0,
+  userInventory: { tiers: {}, charges: {} },
+  selfFacing: 'E',
+
   // Visual effects & smooth humanoid locomotion
   shakePower: 0,
   eruptions: [], // { x, y, bornAt }
@@ -68,8 +74,12 @@ const state = {
   impactEffects: [], // { x, y, type, bornAt }
   decoyEffects: [], // { x, y, bornAt }
   pingEffects: [], // { x, y, label, byUsername, bornAt }
+  floatingTexts: [], // { x, y, text, color, bornAt }
+  bombExplosions: [], // { cells, tier, bornAt }
+  beamFlashes: [], // { fromX, fromY, toX, toY, color, bornAt }
   dustMotes: [], // { x, y, vx, vy, alpha, color, size }
   playerAnim: new Map(), // key -> { visX, visY, walkPhase, movingUntil }
+  moverAnim: new Map(), // moverId -> { visX, visY }
   ghostTargetTile: { x: 9, y: 6 },
   lastHeartbeatAt: 0,
   lastSinkholeAudioAt: 0,
@@ -86,6 +96,8 @@ const el = {
   profileAvatarSlot: document.getElementById('profile-avatar-slot'),
   profileUsername: document.getElementById('profile-username'),
   profileCareerScore: document.getElementById('profile-career-score'),
+  profileCoins: document.getElementById('profile-coins'),
+  btnOpenShop: document.getElementById('btn-open-shop'),
   btnChangeAvatar: document.getElementById('btn-change-avatar'),
   btnToggleIdle: document.getElementById('btn-toggle-idle'),
   btnToggleAudio: document.getElementById('btn-toggle-audio'),
@@ -117,6 +129,8 @@ const el = {
   arenaLevelBadge: document.getElementById('arena-level-badge'),
   arenaDepthBadge: document.getElementById('arena-depth-badge'),
   arenaVisibilityBadge: document.getElementById('arena-visibility-badge'),
+  btnArenaShop: document.getElementById('btn-arena-shop'),
+  arenaCoins: document.getElementById('arena-coins'),
   btnAddBot: document.getElementById('btn-add-bot'),
   btnRemoveBot: document.getElementById('btn-remove-bot'),
   btnCopyLink: document.getElementById('btn-copy-link'),
@@ -127,6 +141,8 @@ const el = {
   btnLeaveRoom: document.getElementById('btn-leave-room'),
 
   hudPhase: document.getElementById('hud-phase'),
+  hudLives: document.getElementById('hud-lives'),
+  hudCoins: document.getElementById('hud-coins'),
   hudKeys: document.getElementById('hud-keys'),
   hudDwellBar: document.getElementById('hud-dwell-bar'),
   matchTimer: document.getElementById('match-timer'),
@@ -146,10 +162,15 @@ const el = {
   resultsPodium: document.getElementById('results-podium'),
   btnResultsLobby: document.getElementById('btn-results-lobby'),
 
+  powerupHotbar: document.getElementById('powerup-hotbar'),
+  powerupHotbarSlots: document.getElementById('powerup-hotbar-slots'),
+  btnThrowBomb: document.getElementById('btn-throw-bomb'),
+
   lobbyControls: document.getElementById('lobby-controls'),
   emoteButtons: document.getElementById('emote-buttons'),
   modifierVotesGrid: document.getElementById('modifier-votes-grid'),
   ghostControls: document.getElementById('ghost-controls'),
+  btnGhostOpenShop: document.getElementById('btn-ghost-open-shop'),
   btnGhostModeDecoy: document.getElementById('btn-ghost-mode-decoy'),
   btnGhostModeSky: document.getElementById('btn-ghost-mode-sky'),
 
@@ -182,6 +203,11 @@ const el = {
   avatarModal: document.getElementById('avatar-modal'),
   swapAvatarGrid: document.getElementById('swap-avatar-grid'),
   btnCloseAvatarModal: document.getElementById('btn-close-avatar-modal'),
+
+  shopModal: document.getElementById('shop-modal'),
+  shopCoins: document.getElementById('shop-coins'),
+  btnCloseShop: document.getElementById('btn-close-shop'),
+  shopGrid: document.getElementById('shop-grid'),
 
   toastContainer: document.getElementById('toast-container'),
 };
@@ -428,6 +454,303 @@ function setAuthMode(mode) {
   el.authError.hidden = true;
 }
 
+function syncWalletFromUser(userObj) {
+  if (!userObj) return;
+  if (typeof userObj.coins === 'number') {
+    state.userCoins = Math.max(0, Math.floor(userObj.coins));
+  }
+  if (userObj.inventory && typeof userObj.inventory === 'object') {
+    state.userInventory = userObj.inventory;
+  }
+  if (state.user && userObj.id && state.user.id === userObj.id) {
+    state.user = { ...state.user, ...userObj };
+  }
+  updateWalletDisplay();
+}
+
+function updateWalletDisplay() {
+  const coinText = `$${state.userCoins}`;
+  if (el.profileCoins) el.profileCoins.textContent = coinText;
+  if (el.arenaCoins) el.arenaCoins.textContent = coinText;
+  if (el.hudCoins) el.hudCoins.textContent = coinText;
+  if (el.shopCoins) el.shopCoins.textContent = coinText;
+  renderPowerupHotbar();
+  if (el.shopModal && !el.shopModal.hidden) {
+    renderShopModal();
+  }
+}
+
+function spawnFloatingText(x, y, text, color = '#fbbf24') {
+  if (x == null || y == null || x < 0 || y < 0) return;
+  state.floatingTexts.push({
+    x,
+    y,
+    text,
+    color,
+    bornAt: performance.now(),
+  });
+}
+
+function getBombBlastCells(bx, by, tier, width, height) {
+  const cells = [];
+  if (tier === 1) {
+    for (let dy = -1; dy <= 1; dy += 1) {
+      for (let dx = -1; dx <= 1; dx += 1) {
+        if (Math.abs(dx) + Math.abs(dy) <= 1) {
+          const cx = bx + dx;
+          const cy = by + dy;
+          if (cx >= 0 && cx < width && cy >= 0 && cy < height) cells.push({ x: cx, y: cy });
+        }
+      }
+    }
+    return cells;
+  }
+  const rad = tier >= 3 ? 2 : 1;
+  for (let dy = -rad; dy <= rad; dy += 1) {
+    for (let dx = -rad; dx <= rad; dx += 1) {
+      if (tier >= 3 && Math.abs(dx) === 2 && Math.abs(dy) === 2) continue;
+      const cx = bx + dx;
+      const cy = by + dy;
+      if (cx >= 0 && cx < width && cy >= 0 && cy < height) cells.push({ x: cx, y: cy });
+    }
+  }
+  return cells;
+}
+
+function renderPowerupHotbar() {
+  if (!el.powerupHotbarSlots) return;
+  const catalog = state.shopCatalog || [];
+  const tiers = (state.userInventory && state.userInventory.tiers) || {};
+  const charges = (state.userInventory && state.userInventory.charges) || {};
+  const me =
+    state.match && state.user
+      ? (state.match.players || []).find((p) => p.userId === state.user.id)
+      : null;
+
+  el.powerupHotbarSlots.innerHTML = '';
+  for (const item of catalog) {
+    const tier = Math.max(1, Number(tiers[item.id]) || 1);
+    const qty = Math.max(0, Number(charges[item.id]) || 0);
+    const isBuffActive = Boolean(
+      me &&
+        me.status === 'alive' &&
+        ((item.id === 'flash' && me.isFlashing) ||
+          (item.id === 'invisible' && me.isInvisible) ||
+          (item.id === 'guard' && me.isGuarded))
+    );
+    const price = item.chargePrices ? item.chargePrices[tier - 1] || 0 : 0;
+
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = `hotbar-slot ${qty === 0 ? 'is-empty' : ''} ${
+      isBuffActive ? 'is-active-buff' : ''
+    }`;
+    btn.dataset.powerupId = item.id;
+    btn.title = `${item.name} (Lv ${tier}) · [${item.hotkey}] · ${
+      qty > 0 ? `${qty} charges` : `Auto-buys for $${price}`
+    } — ${item.descriptions?.[tier - 1] || ''}`;
+
+    btn.innerHTML = `
+      <span class="hotbar-key">${escapeHtml(item.hotkey.split(' / ')[0])}</span>
+      <span class="hotbar-icon">${item.icon}</span>
+      <span class="hotbar-tier">Lv${tier}</span>
+      <span class="hotbar-charges">${qty > 0 ? qty : `$${price}`}</span>
+    `;
+    btn.addEventListener('click', () => triggerPowerup(item.id));
+    el.powerupHotbarSlots.appendChild(btn);
+  }
+}
+
+function renderShopModal() {
+  if (!el.shopGrid) return;
+  if (el.shopCoins) el.shopCoins.textContent = `$${state.userCoins}`;
+
+  const catalog = state.shopCatalog || [];
+  const tiers = (state.userInventory && state.userInventory.tiers) || {};
+  const charges = (state.userInventory && state.userInventory.charges) || {};
+  const meInMatch =
+    state.match && !state.match.ended && state.user
+      ? (state.match.players || []).find((p) => p.userId === state.user.id)
+      : null;
+  const isGhostInMatch = Boolean(meInMatch && meInMatch.status === 'ghost');
+
+  el.shopGrid.innerHTML = '';
+  if (catalog.length === 0) {
+    el.shopGrid.innerHTML = '<p class="empty-state">Loading Armory catalog...</p>';
+    return;
+  }
+
+  for (const item of catalog) {
+    const tier = Math.max(1, Math.min(item.maxTier || 3, Number(tiers[item.id]) || 1));
+    const qty = Math.max(0, Number(charges[item.id]) || 0);
+    const chargePrice = item.chargePrices ? Number(item.chargePrices[tier - 1]) || 0 : 0;
+    const ammoGain = Array.isArray(item.ammoPerBuy)
+      ? Number(item.ammoPerBuy[tier - 1]) || 1
+      : Number(item.ammoPerBuy) || 1;
+    const isMaxTier = tier >= (item.maxTier || 3);
+    const upgradePrice = !isMaxTier && item.upgradePrices ? Number(item.upgradePrices[tier - 1]) || 0 : 0;
+
+    const pipsHtml = [1, 2, 3]
+      .map((n) => `<span class="tier-pip ${tier >= n ? 'is-filled' : ''}"></span>`)
+      .join('');
+
+    const descText = (item.descriptions && item.descriptions[tier - 1]) || '';
+    const nextHint = !isMaxTier && item.descriptions && item.descriptions[tier]
+      ? `Next: ${item.descriptions[tier]}`
+      : 'Maximum Upgrade Reached';
+
+    const buyLabel =
+      item.id === 'life' && isGhostInMatch
+        ? `Revive Now ($${chargePrice})`
+        : `+${ammoGain} Charge${ammoGain > 1 ? 's' : ''} ($${chargePrice})`;
+
+    const card = document.createElement('div');
+    card.className = 'shop-card';
+    card.innerHTML = `
+      <div>
+        <div class="shop-card-top">
+          <div class="shop-card-title-group">
+            <span class="shop-card-icon">${item.icon}</span>
+            <span class="shop-card-name">${escapeHtml(item.name)}</span>
+            <span class="shop-hotkey-pill">${escapeHtml(item.hotkey)}</span>
+          </div>
+          <span class="shop-charges-badge">${qty} owned</span>
+        </div>
+        <div class="shop-tier-row">
+          <span>Level ${tier}/${item.maxTier || 3}</span>
+          <span class="shop-tier-pips">${pipsHtml}</span>
+        </div>
+        <p class="shop-desc">${escapeHtml(descText)}</p>
+        <p class="shop-next-hint">${escapeHtml(nextHint)}</p>
+      </div>
+      <div class="shop-actions">
+        <button
+          type="button"
+          class="btn btn-amber"
+          data-shop-buy="${escapeHtml(item.id)}"
+          data-shop-action="charge"
+          ${state.userCoins < chargePrice ? 'disabled' : ''}
+        >${escapeHtml(buyLabel)}</button>
+        <button
+          type="button"
+          class="btn ${isMaxTier ? 'btn-secondary' : 'btn-primary'}"
+          data-shop-buy="${escapeHtml(item.id)}"
+          data-shop-action="upgrade"
+          ${isMaxTier || state.userCoins < upgradePrice ? 'disabled' : ''}
+        >${isMaxTier ? 'MAX LV 3' : `Upgrade Lv${tier + 1} ($${upgradePrice})`}</button>
+      </div>
+    `;
+    el.shopGrid.appendChild(card);
+  }
+}
+
+async function openShopModal() {
+  if (!state.user) return;
+  if (!state.shopCatalog || state.shopCatalog.length === 0) {
+    try {
+      const res = await apiFetch('/api/shop/catalog');
+      if (res && Array.isArray(res.catalog)) {
+        state.shopCatalog = res.catalog;
+      }
+    } catch {
+      // ignore catalog fetch error
+    }
+  }
+  renderShopModal();
+  el.shopModal.hidden = false;
+}
+
+function closeShopModal() {
+  if (el.shopModal) el.shopModal.hidden = true;
+}
+
+async function buyShopItem(powerupId, action) {
+  if (!state.user) return;
+  soundEngine.unlock();
+
+  const applyPurchaseResult = (res) => {
+    if (!res || !res.ok) {
+      showToast({
+        title: 'Armory Purchase Failed',
+        body: (res && res.error) || 'Insufficient coins or invalid item.',
+        variant: 'danger',
+        durationMs: 2800,
+      });
+      return;
+    }
+    if (res.user) syncWalletFromUser(res.user);
+    soundEngine.playShopPurchase();
+    const item = (state.shopCatalog || []).find((i) => i.id === powerupId);
+    const label = item ? item.name : powerupId;
+    if (res.revived) {
+      closeShopModal();
+      showToast({
+        title: 'Revived in Cavern!',
+        body: `${label} restored you to full health in the active match.`,
+        durationMs: 3200,
+      });
+    } else if (action === 'upgrade') {
+      showToast({
+        title: `${label} Upgraded!`,
+        body: `Upgraded to Level ${res.purchase?.tier || ''}.`,
+        durationMs: 2400,
+      });
+    } else {
+      showToast({
+        title: `Stocked ${label}`,
+        body: `Now carrying ${res.purchase?.charges ?? ''} charges.`,
+        durationMs: 2000,
+      });
+    }
+  };
+
+  if (state.socket && state.connected) {
+    state.socket.emit('shop_buy', { powerupId, action }, applyPurchaseResult);
+  } else {
+    try {
+      const res = await apiFetch('/api/shop/buy', {
+        method: 'POST',
+        body: JSON.stringify({ powerupId, action }),
+      });
+      applyPurchaseResult(res);
+    } catch (err) {
+      showToast({ title: 'Armory Purchase Failed', body: err.message, variant: 'danger' });
+    }
+  }
+}
+
+function triggerPowerup(powerupId, extra = {}) {
+  if (!state.socket || !state.room || state.room.state !== 'match' || !state.match || state.match.ended) {
+    return;
+  }
+  soundEngine.unlock();
+  state.socket.emit(
+    'use_powerup',
+    {
+      powerupId,
+      dir: state.selfFacing || 'E',
+      ...extra,
+    },
+    (res) => {
+      if (res && !res.ok && res.error) {
+        showToast({
+          title: 'Power-Up Unavailable',
+          body: res.error,
+          variant: 'danger',
+          durationMs: 2200,
+        });
+      } else if (res && res.meta && res.meta.autoBought) {
+        const item = (state.shopCatalog || []).find((i) => i.id === powerupId);
+        showToast({
+          title: `Auto-Purchased ${item ? item.name : powerupId}`,
+          body: `Spent $${res.meta.costPaid} coins for an instant pack!`,
+          durationMs: 2000,
+        });
+      }
+    }
+  );
+}
+
 function updateProfileBar() {
   if (!state.user) {
     el.topbarProfile.hidden = true;
@@ -439,6 +762,13 @@ function updateProfileBar() {
   el.profileAvatarSlot.innerHTML = renderAvatarSVG(state.user.avatar_id, 32);
   el.profileUsername.textContent = state.user.username;
   el.profileCareerScore.textContent = `${state.user.career_score} pts · ${state.user.wins} wins`;
+  if (typeof state.user.coins === 'number') {
+    state.userCoins = Math.max(0, Math.floor(state.user.coins));
+  }
+  if (state.user.inventory) {
+    state.userInventory = state.user.inventory;
+  }
+  updateWalletDisplay();
 }
 
 function syncAudioButton() {
@@ -478,6 +808,7 @@ async function handleAuthSubmit(event) {
 
 async function handleSignOut() {
   if (state.isFullscreen) await toggleGameFullscreen(false);
+  closeShopModal();
   try {
     await apiFetch('/api/auth/logout', { method: 'POST' });
   } catch {
@@ -492,6 +823,12 @@ async function handleSignOut() {
   state.connected = false;
   state.room = null;
   state.match = null;
+  state.userCoins = 0;
+  state.userInventory = { tiers: {}, charges: {} };
+  state.floatingTexts = [];
+  state.bombExplosions = [];
+  state.beamFlashes = [];
+  state.moverAnim.clear();
   state.presence = { online: [], offline: [] };
   renderPresence();
   renderStageVisibility();
@@ -515,6 +852,10 @@ function syncPlayerAnimTargets(entities, keyPrefix) {
   const now = performance.now();
   for (const ent of entities) {
     const key = `${keyPrefix}:${ent.userId}`;
+    if (ent.hiddenFromViewer || ent.x < 0 || ent.y < 0) {
+      state.playerAnim.delete(key);
+      continue;
+    }
     const existing = state.playerAnim.get(key);
     if (!existing) {
       state.playerAnim.set(key, {
@@ -585,6 +926,27 @@ function connectRealtimeSocket() {
     renderPublicRooms();
   });
 
+  sock.on('shop_catalog', (payload) => {
+    const list = Array.isArray(payload) ? payload : payload && payload.catalog;
+    if (Array.isArray(list)) {
+      state.shopCatalog = list;
+      renderPowerupHotbar();
+      if (el.shopModal && !el.shopModal.hidden) {
+        renderShopModal();
+      }
+    }
+  });
+
+  sock.on('user_wallet_sync', (payload) => {
+    if (payload && payload.user) {
+      syncWalletFromUser(payload.user);
+    } else if (payload && typeof payload.coins === 'number') {
+      state.userCoins = Math.max(0, Math.floor(payload.coins));
+      if (payload.inventory) state.userInventory = payload.inventory;
+      updateWalletDisplay();
+    }
+  });
+
   sock.on('room_state', (room) => {
     state.room = room;
     if (room && Array.isArray(room.members)) {
@@ -601,6 +963,27 @@ function connectRealtimeSocket() {
     requestAnimationFrame(syncCanvasResolution);
   });
 
+  const applyViewerMatchTelemetry = (matchState) => {
+    if (!matchState) return;
+    let walletChanged = false;
+    if (typeof matchState.viewerCoins === 'number') {
+      state.userCoins = Math.max(0, Math.floor(matchState.viewerCoins));
+      walletChanged = true;
+    }
+    if (matchState.viewerInventory && typeof matchState.viewerInventory === 'object') {
+      state.userInventory = matchState.viewerInventory;
+      walletChanged = true;
+    }
+    const me =
+      state.user && Array.isArray(matchState.players)
+        ? matchState.players.find((p) => p.userId === state.user.id)
+        : null;
+    if (me && me.facing) {
+      state.selfFacing = me.facing;
+    }
+    if (walletChanged) updateWalletDisplay();
+  };
+
   const handleStageStart = (matchState, isAdvance) => {
     state.match = matchState;
     state.matchSyncedAt = performance.now();
@@ -609,11 +992,16 @@ function connectRealtimeSocket() {
     state.impactEffects = [];
     state.decoyEffects = [];
     state.pingEffects = [];
+    state.floatingTexts = [];
+    state.bombExplosions = [];
+    state.beamFlashes = [];
+    state.moverAnim.clear();
     el.matchResultsBanner.hidden = true;
     el.levelTransitionBanner.hidden = true;
     if (matchState && Array.isArray(matchState.players)) {
       syncPlayerAnimTargets(matchState.players, 'match');
     }
+    applyViewerMatchTelemetry(matchState);
     if (isAdvance) soundEngine.playLevelAdvance();
     else soundEngine.playMatchStart();
 
@@ -633,6 +1021,7 @@ function connectRealtimeSocket() {
     if (matchState && Array.isArray(matchState.players)) {
       syncPlayerAnimTargets(matchState.players, 'match');
     }
+    applyViewerMatchTelemetry(matchState);
     renderMatchHud();
     renderScoreboard();
     renderStageVisibility();
@@ -803,7 +1192,253 @@ function connectRealtimeSocket() {
     spawnBurstParticles(ev.x, ev.y, '#14b8a6', 14);
     if (state.user && ev.userId === state.user.id) {
       soundEngine.playShardPickup();
+      if (ev.bulletsGained) {
+        spawnFloatingText(ev.x, ev.y, `+${ev.bulletsGained} AMMO`, '#38bdf8');
+      }
     }
+  });
+
+  sock.on('item_collected', (ev) => {
+    const colorMap = {
+      coin: '#fbbf24',
+      cashbag: '#22c55e',
+      life: '#ef4444',
+      crate: '#38bdf8',
+    };
+    spawnBurstParticles(ev.x, ev.y, colorMap[ev.type] || '#fbbf24', 15);
+    spawnFloatingText(ev.x, ev.y, ev.rewardSummary || 'LOOT!', colorMap[ev.type] || '#fbbf24');
+    if (state.user && ev.userId === state.user.id) {
+      if (ev.type === 'life') soundEngine.playLifePickup();
+      else soundEngine.playCoinPickup();
+    }
+  });
+
+  sock.on('projectile_fired', (ev) => {
+    soundEngine.playBulletFire();
+    if (ev && ev.x != null && ev.y != null) {
+      spawnBurstParticles(ev.x, ev.y, '#38bdf8', 5);
+    }
+  });
+
+  sock.on('player_damaged', (ev) => {
+    soundEngine.playBulletHit();
+    spawnBurstParticles(ev.x, ev.y, '#ef4444', 12);
+    spawnFloatingText(ev.x, ev.y, `-${ev.dmg || 1} HP`, '#f87171');
+    if (state.user && ev.userId === state.user.id) {
+      state.shakePower = Math.max(state.shakePower, 10);
+    }
+  });
+
+  sock.on('bullet_kill', (ev) => {
+    state.shakePower = Math.max(state.shakePower, 16);
+    state.eruptions.push({ x: ev.x, y: ev.y, bornAt: performance.now() });
+    spawnBurstParticles(ev.x, ev.y, '#ef4444', 20);
+    soundEngine.playPredatorStrike();
+    appendSystemChat(`ELIMINATED: ${ev.username} was gunned down by ${ev.byUsername || 'Pulse Blaster'}!`);
+    const isMe = state.user && ev.userId === state.user.id;
+    showToast({
+      title: isMe ? 'Eliminated by Pulse Blaster!' : `${ev.username} Eliminated!`,
+      body: ev.reasonText || 'Hit 3 times by pulse rounds.',
+      variant: 'danger',
+      durationMs: 3600,
+    });
+  });
+
+  sock.on('mover_hit', (ev) => {
+    state.shakePower = Math.max(state.shakePower, 16);
+    state.eruptions.push({ x: ev.x, y: ev.y, bornAt: performance.now() });
+    spawnBurstParticles(ev.x, ev.y, '#ef4444', 20);
+    soundEngine.playRockCrash();
+    appendSystemChat(`HAZARD: ${ev.username} — ${ev.reasonText || 'eliminated by moving hazard!'}`);
+    const isMe = state.user && ev.userId === state.user.id;
+    showToast({
+      title: isMe ? 'Hit by Moving Hazard!' : `${ev.username} Eliminated!`,
+      body: ev.reasonText || 'Watch out for patrolling saws and stalkers.',
+      variant: 'danger',
+      durationMs: 3600,
+    });
+  });
+
+  sock.on('mover_destroyed', (ev) => {
+    spawnBurstParticles(ev.x, ev.y, '#38bdf8', 18);
+    spawnFloatingText(ev.x, ev.y, 'STALKER DOWN +$35', '#38bdf8');
+    soundEngine.playRockCrash();
+  });
+
+  sock.on('guard_activated', (ev) => {
+    soundEngine.playGuardActivate();
+    const p = state.match?.players?.find((pl) => pl.userId === ev.userId);
+    if (p && p.x >= 0) spawnFloatingText(p.x, p.y, 'AEGIS GUARD!', '#38bdf8');
+  });
+
+  sock.on('guard_blocked', (ev) => {
+    spawnBurstParticles(ev.x, ev.y, '#38bdf8', 18);
+    spawnFloatingText(ev.x, ev.y, 'GUARDED!', '#fde047');
+    soundEngine.playShieldBreak();
+  });
+
+  sock.on('life_saved', (ev) => {
+    spawnBurstParticles(ev.x, ev.y, '#fbbf24', 22);
+    spawnFloatingText(ev.x, ev.y, '❤️ LIFE SAVED!', '#fde047');
+    soundEngine.playLifePickup();
+    const isMe = state.user && ev.userId === state.user.id;
+    if (isMe) {
+      state.shakePower = Math.max(state.shakePower, 12);
+      showToast({
+        title: `Extra Life Triggered! (${ev.remainingLives} left)`,
+        body: ev.reasonText || 'Brief invulnerability active — keep moving!',
+        durationMs: 3000,
+      });
+    }
+    appendSystemChat(`SECOND WIND: ${ev.username} lost a life (${ev.remainingLives} remaining).`);
+  });
+
+  sock.on('life_gained', (ev) => {
+    spawnBurstParticles(ev.x, ev.y, '#ef4444', 16);
+    spawnFloatingText(ev.x, ev.y, `+1 LIFE (${ev.lives})`, '#fca5a5');
+    soundEngine.playLifePickup();
+  });
+
+  sock.on('player_revived', (ev) => {
+    state.playerAnim.set(`match:${ev.userId}`, {
+      visX: ev.x,
+      visY: ev.y,
+      walkPhase: 0,
+      movingUntil: 0,
+      lastGridX: ev.x,
+      lastGridY: ev.y,
+    });
+    spawnBurstParticles(ev.x, ev.y, '#22c55e', 24);
+    spawnFloatingText(ev.x, ev.y, '❤️ REVIVED!', '#4ade80');
+    soundEngine.playLifePickup();
+    appendSystemChat(`REVIVAL: ${ev.username} returned to the cavern (${ev.reason || 'Revival Heart'})!`);
+    const isMe = state.user && ev.userId === state.user.id;
+    if (isMe) {
+      showToast({
+        title: 'Revived in Cavern!',
+        body: 'Back in action with 3/3 HP and brief invulnerability.',
+        durationMs: 3000,
+      });
+    }
+  });
+
+  sock.on('flash_activated', (ev) => {
+    soundEngine.playFlashDash();
+    if (state.user && ev.userId === state.user.id) {
+      const p = state.match?.players?.find((pl) => pl.userId === ev.userId);
+      if (p) spawnFloatingText(p.x, p.y, '⚡ CLICK TO BLINK!', '#38bdf8');
+      showToast({
+        title: 'Flash Dash Active!',
+        body: 'Click any glowing tile in range to blink there instantly!',
+        durationMs: 2200,
+      });
+    }
+  });
+
+  sock.on('player_flashed', (ev) => {
+    state.beamFlashes.push({
+      fromX: ev.fromX,
+      fromY: ev.fromY,
+      toX: ev.toX,
+      toY: ev.toY,
+      color: '#38bdf8',
+      bornAt: performance.now(),
+    });
+    state.playerAnim.set(`match:${ev.userId}`, {
+      visX: ev.toX,
+      visY: ev.toY,
+      walkPhase: 0,
+      movingUntil: performance.now() + 180,
+      lastGridX: ev.toX,
+      lastGridY: ev.toY,
+    });
+    spawnBurstParticles(ev.toX, ev.toY, '#38bdf8', 14);
+    soundEngine.playFlashDash();
+  });
+
+  sock.on('cloak_activated', (ev) => {
+    soundEngine.playCloakToggle();
+    if (state.user && ev.userId === state.user.id) {
+      const p = state.match?.players?.find((pl) => pl.userId === ev.userId);
+      if (p) spawnFloatingText(p.x, p.y, '👻 CLOAKED', '#99f6e4');
+    }
+  });
+
+  sock.on('bomb_placed', (ev) => {
+    soundEngine.playBombThrow();
+    spawnBurstParticles(ev.fromX, ev.fromY, '#f59e0b', 6);
+  });
+
+  sock.on('bomb_exploded', (ev) => {
+    state.shakePower = Math.max(state.shakePower, 18);
+    state.bombExplosions.push({
+      cells: Array.isArray(ev.cells) ? ev.cells : [{ x: ev.x, y: ev.y }],
+      tier: ev.tier || 1,
+      bornAt: performance.now(),
+    });
+    spawnBurstParticles(ev.x, ev.y, '#f97316', 24);
+    soundEngine.playBombExplode();
+  });
+
+  sock.on('bomb_hit', (ev) => {
+    state.shakePower = Math.max(state.shakePower, 18);
+    state.eruptions.push({ x: ev.x, y: ev.y, bornAt: performance.now() });
+    spawnBurstParticles(ev.x, ev.y, '#ef4444', 22);
+    appendSystemChat(`BOMB BLAST: ${ev.username} was blasted by ${ev.byUsername || 'Seismic Bomb'}!`);
+    const isMe = state.user && ev.userId === state.user.id;
+    showToast({
+      title: isMe ? 'Eliminated by Seismic Bomb!' : `${ev.username} Blasted!`,
+      body: ev.reasonText || 'Caught inside blast radius.',
+      variant: 'danger',
+      durationMs: 3600,
+    });
+  });
+
+  sock.on('magnet_pulse', (ev) => {
+    soundEngine.playCoinPickup();
+    spawnBurstParticles(ev.x, ev.y, '#fbbf24', 16);
+    if (ev.collectedCount > 0) {
+      spawnFloatingText(ev.x, ev.y, `🧲 PULLED ${ev.collectedCount}`, '#fde68a');
+    }
+  });
+
+  sock.on('freeze_pulse', (ev) => {
+    soundEngine.playFreezePulse();
+    spawnBurstParticles(ev.x, ev.y, '#7dd3fc', 22);
+    spawnFloatingText(ev.x, ev.y, '❄️ CRYO PULSE!', '#bae6fd');
+  });
+
+  sock.on('phase_swap', (ev) => {
+    soundEngine.playFlashDash();
+    if (ev.userId != null) {
+      state.playerAnim.set(`match:${ev.userId}`, {
+        visX: ev.toX,
+        visY: ev.toY,
+        walkPhase: 0,
+        movingUntil: 0,
+        lastGridX: ev.toX,
+        lastGridY: ev.toY,
+      });
+    }
+    if (ev.targetUserId != null) {
+      state.playerAnim.set(`match:${ev.targetUserId}`, {
+        visX: ev.fromX,
+        visY: ev.fromY,
+        walkPhase: 0,
+        movingUntil: 0,
+        lastGridX: ev.fromX,
+        lastGridY: ev.fromY,
+      });
+    }
+    state.beamFlashes.push({
+      fromX: ev.fromX,
+      fromY: ev.fromY,
+      toX: ev.toX,
+      toY: ev.toY,
+      color: '#14b8a6',
+      bornAt: performance.now(),
+    });
+    spawnFloatingText(ev.toX, ev.toY, '🌀 PHASE SWAP!', '#5eead4');
   });
 
   sock.on('player_escaped', (ev) => {
@@ -841,6 +1476,7 @@ function connectRealtimeSocket() {
   sock.on('match_ended', ({ reason, levelReached, outcome }) => {
     if (state.match) state.match.ended = true;
     el.levelTransitionBanner.hidden = true;
+    renderStageVisibility();
     renderMatchResults(reason, levelReached, outcome);
     renderArenaHeader();
     refreshMyProfile();
@@ -849,6 +1485,10 @@ function connectRealtimeSocket() {
   sock.on('returned_to_lobby', (room) => {
     state.match = null;
     state.room = room;
+    state.floatingTexts = [];
+    state.bombExplosions = [];
+    state.beamFlashes = [];
+    state.moverAnim.clear();
     el.matchResultsBanner.hidden = true;
     el.levelTransitionBanner.hidden = true;
     if (room && Array.isArray(room.members)) {
@@ -1067,6 +1707,18 @@ function joinRoomByCode(code) {
     state.match = res.match || null;
     state.matchSyncedAt = performance.now();
     state.roomChat = (res.room && res.room.chatHistory) || [];
+    if (res.match) {
+      if (typeof res.match.viewerCoins === 'number') {
+        state.userCoins = Math.max(0, Math.floor(res.match.viewerCoins));
+      }
+      if (res.match.viewerInventory) {
+        state.userInventory = res.match.viewerInventory;
+      }
+      if (Array.isArray(res.match.players)) {
+        syncPlayerAnimTargets(res.match.players, 'match');
+      }
+      updateWalletDisplay();
+    }
     el.matchResultsBanner.hidden = true;
     renderStageVisibility();
     renderArenaHeader();
@@ -1086,6 +1738,12 @@ function renderStageVisibility() {
 
   const inMatch = Boolean(inRoom && state.room.state === 'match' && state.match);
   el.lobbyControls.hidden = !inRoom || inMatch;
+  if (el.powerupHotbar) {
+    el.powerupHotbar.hidden = !(inMatch && !state.match.ended);
+    if (!el.powerupHotbar.hidden) {
+      renderPowerupHotbar();
+    }
+  }
 
   const myPlayer =
     inMatch && state.user
@@ -1166,15 +1824,18 @@ function renderLobbyControls() {
 
 function renderMatchHud() {
   if (!state.room) return;
+  if (el.hudCoins) el.hudCoins.textContent = `$${state.userCoins}`;
+
   if (state.room.state !== 'match' || !state.match) {
     el.hudPhase.textContent = 'Lobby Sandbox';
+    if (el.hudLives) el.hudLives.textContent = `❤️ ${state.room.startingLives || 2} · 3/3`;
     el.hudKeys.textContent = 'Staging';
     el.hudDwellBar.style.width = '0%';
     el.matchTimer.textContent = '01:50';
     el.playerStatusBadge.textContent = 'Staging';
     el.playerStatusBadge.className = 'hud-value';
     el.playerStreak.textContent = '0';
-    el.moveHistoryTrail.textContent = 'Use WASD / Arrows to walk · Press F for Full Screen';
+    el.moveHistoryTrail.textContent = 'WASD Move · Space/1 Fire · G Throw Bomb · Shop to Upgrade';
     return;
   }
 
@@ -1196,6 +1857,7 @@ function renderMatchHud() {
   const me = state.user ? m.players.find((p) => p.userId === state.user.id) : null;
 
   if (!me) {
+    if (el.hudLives) el.hudLives.textContent = 'Spectator';
     el.playerStatusBadge.textContent = 'Spectator';
     el.playerStatusBadge.className = 'hud-value';
     el.playerStreak.textContent = '0';
@@ -1203,8 +1865,26 @@ function renderMatchHud() {
     return;
   }
 
+  if (el.hudLives) {
+    if (me.status === 'ghost') {
+      el.hudLives.textContent = '💀 0 · Ghost';
+    } else {
+      el.hudLives.textContent = `❤️ ${me.lives ?? 1} · ${me.hp ?? 3}/${me.maxHp || 3}`;
+    }
+  }
+
+  const buffTags = [];
+  if (me.shields > 0) buffTags.push(`🛡${me.shields}`);
+  if (me.isGuarded) buffTags.push('GUARD');
+  if (me.isInvisible) buffTags.push('CLOAK');
+  if (me.isFlashing) buffTags.push('FLASH');
+  if (me.isFrozen) buffTags.push('FROZEN');
+
   const statusMap = {
-    alive: { label: me.shields > 0 ? `Alive · 🛡${me.shields}` : 'Alive', cls: 'hud-value hud-value--alive' },
+    alive: {
+      label: buffTags.length > 0 ? buffTags.join('·') : 'Alive',
+      cls: 'hud-value hud-value--alive',
+    },
     ghost: { label: 'Ghost', cls: 'hud-value hud-value--ghost' },
     escaped: { label: 'Escaped', cls: 'hud-value hud-value--escaped' },
   };
@@ -1229,7 +1909,7 @@ function renderMatchResults(reason, levelReached, outcome) {
     outcome && outcome.winner
       ? `Champion: ${outcome.winner.username}`
       : 'Expedition Ended';
-  el.resultsSubtext.textContent = `${reasonMap[reason] || 'Expedition finished.'} Career scores saved to SQLite.`;
+  el.resultsSubtext.textContent = `${reasonMap[reason] || 'Expedition finished.'} Career scores & coins saved to SQLite.`;
 
   el.resultsPodium.innerHTML = '';
   const summary = (outcome && outcome.summary) || [];
@@ -1237,8 +1917,9 @@ function renderMatchResults(reason, levelReached, outcome) {
     const row = document.createElement('div');
     row.className = 'podium-row';
     const firstTag = p.firstFinishes > 0 ? ` · 🏆${p.firstFinishes}` : '';
+    const elimTag = p.eliminations > 0 ? ` · ⚔${p.eliminations}` : '';
     row.innerHTML = `
-      <span>#${idx + 1} ${escapeHtml(p.username)} (${escapeHtml(p.status)}${firstTag})</span>
+      <span>#${idx + 1} ${escapeHtml(p.username)} (${escapeHtml(p.status)}${firstTag}${elimTag})</span>
       <strong class="tabular" style="color:var(--amber)">${p.score} pts</strong>
     `;
     el.resultsPodium.appendChild(row);
@@ -1260,6 +1941,8 @@ function renderScoreboard() {
       const li = document.createElement('li');
       li.className = 'score-row';
       const isLeader = idx === 0 && p.score > 0;
+      const lifeTxt = `❤️${p.lives ?? 1}`;
+      const elimTxt = p.eliminations > 0 ? ` · ⚔${p.eliminations}` : '';
       const shieldTxt = p.shields > 0 ? ` · 🛡${p.shields}` : '';
       li.innerHTML = `
         <div class="score-left">
@@ -1267,7 +1950,7 @@ function renderScoreboard() {
           <span class="avatar-slot">${renderAvatarSVG(p.avatarId, 28)}</span>
           <div class="score-meta">
             <span class="score-name">${escapeHtml(p.username)}</span>
-            <span class="score-sub">Streak ${p.streak} · Shards ${p.shards}${shieldTxt}</span>
+            <span class="score-sub">${lifeTxt} · Streak ${p.streak} · Shards ${p.shards}${elimTxt}${shieldTxt}</span>
           </div>
         </div>
         <div class="score-right">
@@ -1480,6 +2163,7 @@ function applyMentionCandidate(username) {
 function dispatchDirection(dir) {
   if (!state.room || !state.socket) return;
   soundEngine.unlock();
+  if (DIRS[dir]) state.selfFacing = dir;
 
   if (state.room.state === 'lobby') {
     state.socket.emit('lobby_move', { dir });
@@ -1587,6 +2271,18 @@ function handleCanvasClick(event) {
       : null;
 
     if (me && me.status === 'ghost') {
+      const lifeHeart = (state.match.items || []).find(
+        (it) => !it.collected && it.type === 'life' && it.x === gx && it.y === gy
+      );
+      if (lifeHeart) {
+        state.socket.emit('ghost_claim_life', { x: gx, y: gy, itemId: lifeHeart.id }, (res) => {
+          if (res && !res.ok && res.error) {
+            showToast({ title: 'Revive Failed', body: res.error, variant: 'danger', durationMs: 2200 });
+          }
+        });
+        return;
+      }
+
       state.ghostTargetTile = { x: gx, y: gy };
       const evt = state.ghostClickMode === 'sky' ? 'spectator_sky_drop' : 'spectator_decoy';
       state.socket.emit(evt, { x: gx, y: gy }, (res) => {
@@ -1598,6 +2294,15 @@ function handleCanvasClick(event) {
     }
 
     if (me && me.status === 'alive') {
+      if (me.isFlashing) {
+        state.socket.emit('flash_dash_to', { x: gx, y: gy }, (res) => {
+          if (res && !res.ok && res.error) {
+            showToast({ title: 'Flash Dash Blocked', body: res.error, variant: 'danger', durationMs: 1800 });
+          }
+        });
+        return;
+      }
+
       const dx = gx - me.x;
       const dy = gy - me.y;
       if (dx === 0 && dy === 0) return;
@@ -1902,6 +2607,31 @@ function renderMatchCavern(c, w, h, now) {
     }
   }
 
+  // 1B. Clickable Flash Dash Range Highlight
+  if (me && me.status === 'alive' && me.isFlashing) {
+    const flashTier = Math.max(1, Number(state.userInventory?.tiers?.flash) || 1);
+    const maxDist = flashTier === 1 ? 7 : flashTier === 2 ? 12 : 99;
+    const pulse = 0.55 + 0.45 * Math.sin(now * 0.012);
+    c.save();
+    for (let y = 0; y < rows; y += 1) {
+      for (let x = 0; x < cols; x += 1) {
+        const tile = m.grid[y][x];
+        if (tile === 1 || tile === 5) continue;
+        const d = Math.abs(x - me.x) + Math.abs(y - me.y);
+        if (d > 0 && d <= maxDist) {
+          const px = offsetX + x * tileSize;
+          const py = offsetY + y * tileSize;
+          c.fillStyle = `rgba(56, 189, 248, ${(0.09 + 0.07 * pulse).toFixed(3)})`;
+          c.fillRect(px + 2, py + 2, tileSize - 4, tileSize - 4);
+          c.strokeStyle = `rgba(56, 189, 248, ${(0.35 + 0.25 * pulse).toFixed(3)})`;
+          c.lineWidth = 1.2;
+          c.strokeRect(px + 2, py + 2, tileSize - 4, tileSize - 4);
+        }
+      }
+    }
+    c.restore();
+  }
+
   // 2. Render Portal Relay Key Switches
   for (const k of m.keys || []) {
     const cx = offsetX + (k.x + 0.5) * tileSize;
@@ -1986,8 +2716,286 @@ function renderMatchCavern(c, w, h, now) {
     c.restore();
   }
 
-  // 5. Render Incoming Sky Boulders & Ground Tectonic Spikes
+  // 4B. Render Floor Loot Pickups (Coins, Cashbags, Life Hearts, Crates)
   const wallNow = Date.now();
+  const isViewerGhost = Boolean(me && me.status === 'ghost');
+  for (const item of m.items || []) {
+    if (item.collected) continue;
+    const cx = offsetX + (item.x + 0.5) * tileSize;
+    const cy = offsetY + (item.y + 0.5) * tileSize + Math.sin(now * 0.0055 + item.x + item.y) * 2.2;
+    const r = tileSize * 0.24;
+    c.save();
+
+    if (item.type === 'coin') {
+      const spinScale = 0.45 + 0.55 * Math.abs(Math.cos(now * 0.0045 + item.x));
+      c.fillStyle = '#fbbf24';
+      c.strokeStyle = '#fef08a';
+      c.lineWidth = 1.6;
+      c.beginPath();
+      c.ellipse(cx, cy, r * spinScale, r, 0, 0, Math.PI * 2);
+      c.fill();
+      c.stroke();
+      c.fillStyle = '#78350f';
+      c.font = `800 ${Math.max(8, Math.floor(tileSize * 0.26))}px system-ui, sans-serif`;
+      c.textAlign = 'center';
+      c.textBaseline = 'middle';
+      if (spinScale > 0.55) c.fillText('$', cx, cy + 0.5);
+    } else if (item.type === 'cashbag') {
+      c.fillStyle = '#15803d';
+      c.strokeStyle = '#fbbf24';
+      c.lineWidth = 1.8;
+      c.beginPath();
+      c.roundRect(cx - r * 0.9, cy - r * 0.72, r * 1.8, r * 1.55, 5);
+      c.fill();
+      c.stroke();
+      c.fillStyle = '#fde047';
+      c.font = `800 ${Math.max(9, Math.floor(tileSize * 0.28))}px system-ui, sans-serif`;
+      c.textAlign = 'center';
+      c.textBaseline = 'middle';
+      c.fillText('$', cx, cy + 1);
+    } else if (item.type === 'life') {
+      const pulse = 0.75 + 0.25 * Math.sin(now * 0.008);
+      if (isViewerGhost) {
+        c.strokeStyle = `rgba(34, 197, 94, ${pulse.toFixed(3)})`;
+        c.lineWidth = 2.4;
+        c.beginPath();
+        c.arc(cx, cy, tileSize * 0.42, 0, Math.PI * 2);
+        c.stroke();
+      }
+      c.fillStyle = '#ef4444';
+      c.strokeStyle = '#fecaca';
+      c.lineWidth = 1.6;
+      const hs = r * 1.05 * (0.94 + 0.08 * pulse);
+      c.beginPath();
+      c.moveTo(cx, cy + hs * 0.85);
+      c.bezierCurveTo(cx - hs * 1.4, cy - hs * 0.1, cx - hs * 0.65, cy - hs * 1.15, cx, cy - hs * 0.35);
+      c.bezierCurveTo(cx + hs * 0.65, cy - hs * 1.15, cx + hs * 1.4, cy - hs * 0.1, cx, cy + hs * 0.85);
+      c.fill();
+      c.stroke();
+      if (isViewerGhost) {
+        c.fillStyle = '#86efac';
+        c.font = `700 ${Math.max(8, Math.floor(tileSize * 0.2))}px system-ui, sans-serif`;
+        c.textAlign = 'center';
+        c.fillText('REVIVE', cx, cy - tileSize * 0.45);
+      }
+    } else {
+      // Mystery Crate
+      c.fillStyle = '#1e293b';
+      c.strokeStyle = '#14b8a6';
+      c.lineWidth = 1.8;
+      c.beginPath();
+      c.roundRect(cx - r * 0.9, cy - r * 0.9, r * 1.8, r * 1.8, 4);
+      c.fill();
+      c.stroke();
+      c.fillStyle = '#fbbf24';
+      c.font = `800 ${Math.max(10, Math.floor(tileSize * 0.3))}px system-ui, sans-serif`;
+      c.textAlign = 'center';
+      c.textBaseline = 'middle';
+      c.fillText('?', cx, cy + 1);
+    }
+
+    c.restore();
+  }
+
+  // 4C. Render Active Seismic Bombs & Blast Zone Previews
+  for (const b of m.bombs || []) {
+    const cells = getBombBlastCells(b.x, b.y, b.tier || 1, cols, rows);
+    const totalFuse = Math.max(200, b.detonateAt - b.placedAt);
+    const fuseFrac = Math.max(0, Math.min(1, (wallNow - b.placedAt) / totalFuse));
+    const landed = wallNow >= (b.landedAt || b.placedAt);
+
+    c.save();
+    for (const cell of cells) {
+      const bpx = offsetX + cell.x * tileSize;
+      const bpy = offsetY + cell.y * tileSize;
+      c.fillStyle = `rgba(239, 68, 68, ${(0.12 + fuseFrac * 0.22).toFixed(3)})`;
+      c.fillRect(bpx + 2, bpy + 2, tileSize - 4, tileSize - 4);
+      c.strokeStyle = `rgba(245, 158, 11, ${(0.35 + fuseFrac * 0.45).toFixed(3)})`;
+      c.lineWidth = 1.2;
+      c.strokeRect(bpx + 2, bpy + 2, tileSize - 4, tileSize - 4);
+    }
+
+    let drawGx = b.x;
+    let drawGy = b.y;
+    let arcLift = 0;
+    if (!landed && b.mode === 'throw') {
+      const flyDur = Math.max(1, b.landedAt - b.placedAt);
+      const t = Math.max(0, Math.min(1, (wallNow - b.placedAt) / flyDur));
+      drawGx = b.fromX + (b.x - b.fromX) * t;
+      drawGy = b.fromY + (b.y - b.fromY) * t;
+      arcLift = Math.sin(t * Math.PI) * tileSize * 0.85;
+    }
+
+    const bx = offsetX + (drawGx + 0.5) * tileSize;
+    const by = offsetY + (drawGy + 0.5) * tileSize - arcLift;
+    const br = tileSize * (0.24 + (landed ? Math.sin(fuseFrac * Math.PI * 6) * 0.03 : 0));
+
+    c.fillStyle = '#111827';
+    c.strokeStyle = fuseFrac > 0.72 ? '#ef4444' : '#f59e0b';
+    c.lineWidth = 2;
+    c.beginPath();
+    c.arc(bx, by, br, 0, Math.PI * 2);
+    c.fill();
+    c.stroke();
+
+    c.fillStyle = fuseFrac > 0.65 ? '#fef08a' : '#f97316';
+    c.beginPath();
+    c.arc(bx + br * 0.45, by - br * 0.55, Math.max(2, br * 0.3), 0, Math.PI * 2);
+    c.fill();
+    c.restore();
+  }
+
+  state.bombExplosions = state.bombExplosions.filter((ex) => now - ex.bornAt < 550);
+  for (const ex of state.bombExplosions) {
+    const age = (now - ex.bornAt) / 550;
+    c.save();
+    for (const cell of ex.cells || []) {
+      const cx = offsetX + (cell.x + 0.5) * tileSize;
+      const cy = offsetY + (cell.y + 0.5) * tileSize;
+      c.fillStyle = `rgba(249, 115, 22, ${((1 - age) * 0.55).toFixed(3)})`;
+      c.beginPath();
+      c.arc(cx, cy, tileSize * (0.35 + age * 0.35), 0, Math.PI * 2);
+      c.fill();
+      c.strokeStyle = `rgba(254, 240, 138, ${(1 - age).toFixed(3)})`;
+      c.lineWidth = 2;
+      c.stroke();
+    }
+    c.restore();
+  }
+
+  // 4D. Render Moving Lethal Hazards (Saws, Stalkers, Magma Sweepers)
+  for (const mv of m.movers || []) {
+    let mAnim = state.moverAnim.get(mv.id);
+    if (!mAnim || Math.hypot(mv.x - mAnim.visX, mv.y - mAnim.visY) > 3) {
+      mAnim = { visX: mv.x, visY: mv.y };
+      state.moverAnim.set(mv.id, mAnim);
+    } else {
+      mAnim.visX += (mv.x - mAnim.visX) * 0.35;
+      mAnim.visY += (mv.y - mAnim.visY) * 0.35;
+    }
+
+    const cx = offsetX + (mAnim.visX + 0.5) * tileSize;
+    const cy = offsetY + (mAnim.visY + 0.5) * tileSize;
+    const mr = tileSize * 0.32;
+    c.save();
+
+    if (mv.kind === 'saw') {
+      const spin = mv.isFrozen ? 0 : now * 0.012;
+      c.translate(cx, cy);
+      c.rotate(spin);
+      c.fillStyle = '#cbd5e1';
+      c.strokeStyle = '#64748b';
+      c.lineWidth = 1.4;
+      const teeth = 8;
+      c.beginPath();
+      for (let i = 0; i < teeth * 2; i += 1) {
+        const a = (i / (teeth * 2)) * Math.PI * 2;
+        const rad = i % 2 === 0 ? mr * 1.08 : mr * 0.68;
+        const px = Math.cos(a) * rad;
+        const py = Math.sin(a) * rad;
+        if (i === 0) c.moveTo(px, py);
+        else c.lineTo(px, py);
+      }
+      c.closePath();
+      c.fill();
+      c.stroke();
+      c.fillStyle = '#ef4444';
+      c.beginPath();
+      c.arc(0, 0, mr * 0.34, 0, Math.PI * 2);
+      c.fill();
+      c.setTransform(1, 0, 0, 1, 0, 0);
+    } else if (mv.kind === 'stalker') {
+      // Subterranean Stalker (2 HP beast)
+      c.fillStyle = '#1f2937';
+      c.strokeStyle = '#ef4444';
+      c.lineWidth = 2;
+      c.beginPath();
+      c.arc(cx, cy, mr * 0.92, 0, Math.PI * 2);
+      c.fill();
+      c.stroke();
+
+      // Glowing crimson predator eyes
+      c.fillStyle = '#f87171';
+      c.beginPath();
+      c.arc(cx - mr * 0.32, cy - mr * 0.12, Math.max(1.8, mr * 0.18), 0, Math.PI * 2);
+      c.arc(cx + mr * 0.32, cy - mr * 0.12, Math.max(1.8, mr * 0.18), 0, Math.PI * 2);
+      c.fill();
+
+      // Stalker HP Pips above carapace
+      const maxHp = mv.maxHp || 2;
+      const hp = Math.max(0, mv.hp ?? maxHp);
+      const pipW = Math.max(5, tileSize * 0.16);
+      const pipStart = cx - ((maxHp * pipW + (maxHp - 1) * 2) / 2);
+      for (let i = 0; i < maxHp; i += 1) {
+        c.fillStyle = i < hp ? '#ef4444' : 'rgba(15, 23, 42, 0.85)';
+        c.fillRect(pipStart + i * (pipW + 2), cy - mr - 7, pipW, 3.5);
+      }
+    } else {
+      // Magma Sweeper
+      const pulse = 0.75 + 0.25 * Math.sin(now * 0.014 + mv.x);
+      c.fillStyle = `rgba(249, 115, 22, ${0.35 * pulse})`;
+      c.beginPath();
+      c.arc(cx, cy, mr * 1.15, 0, Math.PI * 2);
+      c.fill();
+
+      c.fillStyle = '#ea580c';
+      c.strokeStyle = '#fde047';
+      c.lineWidth = 2;
+      c.beginPath();
+      c.arc(cx, cy, mr * 0.76, 0, Math.PI * 2);
+      c.fill();
+      c.stroke();
+    }
+
+    if (mv.isFrozen) {
+      c.fillStyle = 'rgba(56, 189, 248, 0.35)';
+      c.strokeStyle = '#bae6fd';
+      c.lineWidth = 2;
+      c.beginPath();
+      c.roundRect(cx - mr * 1.05, cy - mr * 1.05, mr * 2.1, mr * 2.1, 6);
+      c.fill();
+      c.stroke();
+    }
+
+    c.restore();
+  }
+
+  // 4E. Render Pulse Blaster Projectiles & Flash/Swap Beams
+  state.beamFlashes = state.beamFlashes.filter((bf) => now - bf.bornAt < 340);
+  for (const bf of state.beamFlashes) {
+    const age = (now - bf.bornAt) / 340;
+    c.save();
+    c.globalAlpha = 1 - age;
+    c.strokeStyle = bf.color || '#38bdf8';
+    c.lineWidth = Math.max(1.5, tileSize * 0.14 * (1 - age));
+    c.beginPath();
+    c.moveTo(offsetX + (bf.fromX + 0.5) * tileSize, offsetY + (bf.fromY + 0.5) * tileSize);
+    c.lineTo(offsetX + (bf.toX + 0.5) * tileSize, offsetY + (bf.toY + 0.5) * tileSize);
+    c.stroke();
+    c.restore();
+  }
+
+  for (const pr of m.projectiles || []) {
+    const px = offsetX + (pr.x + 0.5) * tileSize;
+    const py = offsetY + (pr.y + 0.5) * tileSize;
+    const len = tileSize * 0.32;
+    c.save();
+    c.strokeStyle = '#38bdf8';
+    c.lineWidth = Math.max(2.5, tileSize * 0.12);
+    c.lineCap = 'round';
+    c.beginPath();
+    c.moveTo(px - pr.dx * len, py - pr.dy * len);
+    c.lineTo(px + pr.dx * (len * 0.35), py + pr.dy * (len * 0.35));
+    c.stroke();
+
+    c.fillStyle = '#fef08a';
+    c.beginPath();
+    c.arc(px, py, Math.max(2.5, tileSize * 0.09), 0, Math.PI * 2);
+    c.fill();
+    c.restore();
+  }
+
+  // 5. Render Incoming Sky Boulders & Ground Tectonic Spikes
   for (const hz of m.hazards || []) {
     const px = offsetX + hz.x * tileSize;
     const py = offsetY + hz.y * tileSize;
@@ -2084,11 +3092,12 @@ function renderMatchCavern(c, w, h, now) {
     drawSubtleFractureClue(c, px, py, tileSize, 0.8 * fade, now);
   }
 
-  // 8. Render Humanoid Operatives & Bots
+  // 8. Render Humanoid Operatives & Bots (skip cloaked rivals)
   const sortedByScore = [...m.players].sort((a, b) => b.score - a.score);
   const leaderId = sortedByScore[0] && sortedByScore[0].score > 0 ? sortedByScore[0].userId : null;
 
   for (const p of m.players) {
+    if (p.hiddenFromViewer || p.x < 0 || p.y < 0) continue;
     const anim = stepAndGetAnimPos('match', p, now);
     const cx = offsetX + (anim.visX + 0.5) * tileSize;
     const cy = offsetY + (anim.visY + 0.5) * tileSize;
@@ -2102,6 +3111,14 @@ function renderMatchCavern(c, w, h, now) {
       facing: p.facing,
       username: p.username,
       hasShield: p.shields > 0,
+      hp: p.hp,
+      maxHp: p.maxHp,
+      lives: p.lives,
+      isGuarded: p.isGuarded,
+      isInvisible: p.isInvisible,
+      isFlashing: p.isFlashing,
+      isFrozen: p.isFrozen,
+      isInvuln: p.isInvuln,
       dwellRatio: pDwellRatio,
       walkPhase: anim.walkPhase,
       isMoving: anim.isMoving,
@@ -2215,6 +3232,25 @@ function renderMatchCavern(c, w, h, now) {
     c.fillStyle = fog;
     c.fillRect(offsetX, offsetY, cols * tileSize, rows * tileSize);
   }
+
+  // 13. Floating Combat & Loot Popups
+  state.floatingTexts = state.floatingTexts.filter((ft) => now - ft.bornAt < 950);
+  for (const ft of state.floatingTexts) {
+    const age = (now - ft.bornAt) / 950;
+    const fx = offsetX + (ft.x + 0.5) * tileSize;
+    const fy = offsetY + (ft.y + 0.2) * tileSize - age * tileSize * 0.72;
+    c.save();
+    c.globalAlpha = Math.max(0, 1 - age * age);
+    c.font = `800 ${Math.max(11, Math.floor(tileSize * 0.34))}px system-ui, sans-serif`;
+    c.textAlign = 'center';
+    c.textBaseline = 'middle';
+    c.strokeStyle = 'rgba(7, 9, 12, 0.92)';
+    c.lineWidth = 3.2;
+    c.strokeText(ft.text, fx, fy);
+    c.fillStyle = ft.color || '#fbbf24';
+    c.fillText(ft.text, fx, fy);
+    c.restore();
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -2258,6 +3294,23 @@ function wireEvents() {
 
   el.btnCloseAvatarModal.addEventListener('click', () => {
     el.avatarModal.hidden = true;
+  });
+
+  // Armory Shop Modal & Power-Up Bar
+  el.btnOpenShop?.addEventListener('click', openShopModal);
+  el.btnArenaShop?.addEventListener('click', openShopModal);
+  el.btnGhostOpenShop?.addEventListener('click', openShopModal);
+  el.btnCloseShop?.addEventListener('click', closeShopModal);
+  el.shopModal?.addEventListener('click', (e) => {
+    if (e.target === el.shopModal) closeShopModal();
+  });
+  el.shopGrid?.addEventListener('click', (e) => {
+    const buyBtn = e.target.closest('[data-shop-buy]');
+    if (!buyBtn || buyBtn.disabled) return;
+    buyShopItem(buyBtn.dataset.shopBuy, buyBtn.dataset.shopAction || 'charge');
+  });
+  el.btnThrowBomb?.addEventListener('click', () => {
+    triggerPowerup('bomb', { mode: 'throw' });
   });
 
   // Room Browser controls
@@ -2492,7 +3545,14 @@ function wireEvents() {
   window.addEventListener('keydown', (e) => {
     const activeTag = document.activeElement?.tagName;
     if (activeTag === 'INPUT' || activeTag === 'TEXTAREA') return;
-    if (!el.authModal.hidden || !el.avatarModal.hidden) return;
+
+    if (e.key === 'Escape' && el.shopModal && !el.shopModal.hidden) {
+      e.preventDefault();
+      closeShopModal();
+      return;
+    }
+
+    if (!el.authModal.hidden || !el.avatarModal.hidden || (el.shopModal && !el.shopModal.hidden)) return;
 
     if ((e.key === 'f' || e.key === 'F') && state.room) {
       e.preventDefault();
@@ -2503,6 +3563,34 @@ function wireEvents() {
       e.preventDefault();
       toggleGameFullscreen(false);
       return;
+    }
+
+    if (state.room && state.room.state === 'match' && state.match && !state.match.ended) {
+      if (e.code === 'Space' || e.key === '1') {
+        e.preventDefault();
+        triggerPowerup('bullets');
+        return;
+      }
+      const hotbarKeyMap = {
+        '2': 'flash',
+        '3': 'invisible',
+        '4': 'guard',
+        '5': 'bomb',
+        '6': 'magnet',
+        '7': 'freeze',
+        '8': 'swap',
+        '9': 'life',
+      };
+      if (hotbarKeyMap[e.key]) {
+        e.preventDefault();
+        triggerPowerup(hotbarKeyMap[e.key]);
+        return;
+      }
+      if (e.key === 'g' || e.key === 'G') {
+        e.preventDefault();
+        triggerPowerup('bomb', { mode: 'throw' });
+        return;
+      }
     }
 
     const keyMap = {
@@ -2637,6 +3725,15 @@ async function boot() {
   wireEvents();
   syncCanvasResolution();
   requestAnimationFrame(renderCanvasFrame);
+
+  apiFetch('/api/shop/catalog')
+    .then((res) => {
+      if (res && Array.isArray(res.catalog)) {
+        state.shopCatalog = res.catalog;
+        renderPowerupHotbar();
+      }
+    })
+    .catch(() => {});
 
   try {
     const res = await apiFetch('/api/auth/session');

@@ -407,6 +407,205 @@ app.get('/api/leaderboard', (_req, res) => {
   });
 });
 
+function getChargePrice(item, tier = 1) {
+  if (!item || !Array.isArray(item.chargePrices) || item.chargePrices.length === 0) return 0;
+  const idx = Math.max(0, Math.min(item.chargePrices.length - 1, Number(tier) - 1));
+  return Number(item.chargePrices[idx]) || 0;
+}
+
+function getUpgradePrice(item, currentTier = 1) {
+  if (!item || currentTier >= item.maxTier || !Array.isArray(item.upgradePrices)) return 0;
+  if (
+    item.upgradePrices.length >= item.maxTier &&
+    (!item.upgradePrices[0] || item.upgradePrices[0] === 0)
+  ) {
+    return Number(item.upgradePrices[currentTier]) || 0;
+  }
+  return Number(item.upgradePrices[currentTier - 1]) || 0;
+}
+
+function getAmmoPerBuy(item, tier = 1) {
+  if (!item) return 1;
+  if (Array.isArray(item.ammoPerBuy)) {
+    const idx = Math.max(0, Math.min(item.ammoPerBuy.length - 1, Number(tier) - 1));
+    return Math.max(1, Number(item.ammoPerBuy[idx]) || 1);
+  }
+  return Math.max(1, Number(item.ammoPerBuy) || 1);
+}
+
+function emitWalletSync(userId, updatedUser) {
+  const live = onlineUsers.get(userId);
+  if (!live) return;
+  for (const sock of live.sockets) {
+    sock.emit('user_wallet_sync', { user: updatedUser });
+  }
+}
+
+function findSafeReviveTile(map, preferX, preferY) {
+  if (
+    preferX >= 0 &&
+    preferX < map.width &&
+    preferY >= 0 &&
+    preferY < map.height &&
+    map.grid[preferY][preferX] === 0
+  ) {
+    return { x: preferX, y: preferY };
+  }
+  if (map.spawns && map.spawns.length > 0) {
+    return { x: map.spawns[0].x, y: map.spawns[0].y };
+  }
+  for (let y = 1; y < map.height - 1; y += 1) {
+    for (let x = 1; x < map.width - 1; x += 1) {
+      if (map.grid[y][x] === 0) return { x, y };
+    }
+  }
+  return { x: 1, y: 1 };
+}
+
+function reviveGhostPlayer(room, player, x, y, reason = 'Revival Heart') {
+  const m = room.match;
+  if (!m || m.ended || m.transitioning || player.status !== 'ghost') return false;
+  const now = Date.now();
+  const safe = findSafeReviveTile(m.map, x, y);
+  player.status = 'alive';
+  player.lives = Math.max(1, player.lives || 0);
+  player.hp = player.maxHp || 3;
+  player.x = safe.x;
+  player.y = safe.y;
+  player.actionHistory = [];
+  player.eliminatedReason = null;
+  player.invulnUntil = now + 2600;
+  player.tileEnteredAt = now + 1500;
+  io.to(`room:${room.code}`).emit('player_revived', {
+    userId: player.userId,
+    username: player.username,
+    avatarId: player.avatarId,
+    x: safe.x,
+    y: safe.y,
+    lives: player.lives,
+    reason,
+  });
+  return true;
+}
+
+function handleShopPurchase(userId, payload = {}) {
+  const powerupId = String(payload.powerupId || payload.id || '').trim();
+  const action = payload.action === 'upgrade' ? 'upgrade' : 'charge';
+  const item = db.POWERUP_MAP.get(powerupId);
+  if (!item) {
+    const err = new Error('Unknown power-up.');
+    err.statusCode = 400;
+    throw err;
+  }
+
+  let purchaseMeta = null;
+  const updatedUser = db.adjustUserCoinsAndInventory(userId, ({ coins, inventory }) => {
+    const nextInv = {
+      tiers: { ...inventory.tiers },
+      charges: { ...inventory.charges },
+    };
+    const currentTier = Math.max(1, Math.min(item.maxTier, Number(nextInv.tiers[powerupId]) || 1));
+
+    if (action === 'upgrade') {
+      if (currentTier >= item.maxTier) {
+        const err = new Error(`${item.name} is already at max Level ${item.maxTier}.`);
+        err.statusCode = 400;
+        throw err;
+      }
+      const price = getUpgradePrice(item, currentTier);
+      if (coins < price) {
+        const err = new Error(`Need $${price} coins to upgrade ${item.name} (have $${coins}).`);
+        err.statusCode = 400;
+        throw err;
+      }
+      const nextTier = currentTier + 1;
+      nextInv.tiers[powerupId] = nextTier;
+      purchaseMeta = {
+        powerupId,
+        action: 'upgrade',
+        tier: nextTier,
+        pricePaid: price,
+        charges: Number(nextInv.charges[powerupId]) || 0,
+      };
+      return { coins: coins - price, inventory: nextInv };
+    }
+
+    const price = getChargePrice(item, currentTier);
+    if (coins < price) {
+      const err = new Error(`Need $${price} coins for ${item.name} (have $${coins}).`);
+      err.statusCode = 400;
+      throw err;
+    }
+    const ammoGain = getAmmoPerBuy(item, currentTier);
+    nextInv.charges[powerupId] = (Number(nextInv.charges[powerupId]) || 0) + ammoGain;
+    purchaseMeta = {
+      powerupId,
+      action: 'charge',
+      tier: currentTier,
+      ammoGain,
+      pricePaid: price,
+      charges: nextInv.charges[powerupId],
+    };
+    return { coins: coins - price, inventory: nextInv };
+  });
+
+  let finalUser = updatedUser;
+  let revived = false;
+
+  const live = onlineUsers.get(userId);
+  const room = live && live.roomCode ? rooms.get(live.roomCode) : null;
+  if (room && room.state === 'match' && room.match && !room.match.ended) {
+    const mp = room.match.players.get(userId);
+    if (mp) {
+      mp.walletCoins = finalUser.coins;
+      mp.inventory = finalUser.inventory;
+
+      // Buying a Revival Heart while eliminated immediately consumes 1 charge & revives the Ghost
+      if (
+        powerupId === 'life' &&
+        action === 'charge' &&
+        mp.status === 'ghost' &&
+        !room.match.transitioning &&
+        (finalUser.inventory.charges.life || 0) >= 1
+      ) {
+        finalUser = db.adjustUserCoinsAndInventory(userId, ({ coins, inventory }) => {
+          const nextInv = {
+            tiers: { ...inventory.tiers },
+            charges: { ...inventory.charges },
+          };
+          nextInv.charges.life = Math.max(0, (Number(nextInv.charges.life) || 0) - 1);
+          return { coins, inventory: nextInv };
+        });
+        mp.walletCoins = finalUser.coins;
+        mp.inventory = finalUser.inventory;
+        revived = reviveGhostPlayer(room, mp, mp.x, mp.y, 'Shop Revival Heart');
+      }
+      broadcastMatchState(room);
+    }
+  }
+
+  emitWalletSync(userId, finalUser);
+  return { user: finalUser, purchase: purchaseMeta, revived };
+}
+
+app.get('/api/shop/catalog', (_req, res) => {
+  res.json({ catalog: db.POWERUP_CATALOG });
+});
+
+app.post('/api/shop/buy', (req, res) => {
+  const user = getAuthenticatedUser(req);
+  if (!user) {
+    res.status(401).json({ error: 'Authentication required.' });
+    return;
+  }
+  try {
+    const result = handleShopPurchase(user.id, req.body || {});
+    res.json({ ok: true, user: result.user, purchase: result.purchase, revived: result.revived });
+  } catch (err) {
+    res.status(err.statusCode || 400).json({ error: err.message || 'Purchase failed.' });
+  }
+});
+
 // ---------------------------------------------------------------------------
 // "Never Repeat Yourself" Engine & Multi-Level Procedural Cavern Generator
 // ---------------------------------------------------------------------------
@@ -697,6 +896,39 @@ function generateCavernMap(levelCfgOrDepth, activeModifiers = [], legacyOpts = {
       collected: false,
     }));
 
+  // Loot pickups: Coins, Cash Bags, Life Hearts & Mystery Crates
+  let cursor = shardTargetCount + 3;
+  const takeItems = (count, type, valueFn) => {
+    const out = [];
+    for (let i = 0; i < count && cursor < floorCandidates.length; i += 1) {
+      const pos = floorCandidates[cursor++];
+      out.push({
+        id: `item_${type}_${i + 1}`,
+        type,
+        x: pos.x,
+        y: pos.y,
+        value: valueFn(i),
+        collected: false,
+      });
+    }
+    return out;
+  };
+
+  const coinCount = 5 + levelCfg.level;
+  const cashbagCount = 2 + Math.floor(levelCfg.level / 2);
+  const lifeCount = levelCfg.level >= 3 ? 2 : 1;
+  const crateCount = 2;
+
+  const coinVal = Math.max(25, Math.round((25 * levelCfg.scoreMult) / 5) * 5);
+  const bagVal = Math.max(75, Math.round((70 + levelCfg.level * 20) / 5) * 5);
+
+  const items = [
+    ...takeItems(coinCount, 'coin', () => coinVal),
+    ...takeItems(cashbagCount, 'cashbag', () => bagVal),
+    ...takeItems(lifeCount, 'life', () => 1),
+    ...takeItems(crateCount, 'crate', () => 1),
+  ];
+
   return {
     width,
     height,
@@ -707,7 +939,129 @@ function generateCavernMap(levelCfgOrDepth, activeModifiers = [], legacyOpts = {
     portalsUnlocked: keys.length === 0,
     shards,
     powerups,
+    items,
   };
+}
+
+function spawnMoversForLevel(map, levelCfg) {
+  const { width, height, grid, spawns, portals } = map;
+  const candidates = [];
+  const used = new Set();
+
+  const farFromEndpoints = (x, y, minSpawnDist, minPortalDist) => {
+    for (const s of spawns) {
+      if (Math.abs(s.x - x) + Math.abs(s.y - y) < minSpawnDist) return false;
+    }
+    for (const p of portals) {
+      if (Math.abs(p.x - x) + Math.abs(p.y - y) < minPortalDist) return false;
+    }
+    return true;
+  };
+
+  for (let y = 1; y < height - 1; y += 1) {
+    for (let x = 2; x < width - 2; x += 1) {
+      if (grid[y][x] === 0 && farFromEndpoints(x, y, 5, 3)) {
+        candidates.push({ x, y });
+      }
+    }
+  }
+  if (candidates.length === 0) {
+    for (let y = 1; y < height - 1; y += 1) {
+      for (let x = 1; x < width - 1; x += 1) {
+        if (grid[y][x] === 0 && farFromEndpoints(x, y, 3, 2)) {
+          candidates.push({ x, y });
+        }
+      }
+    }
+  }
+
+  for (let i = candidates.length - 1; i > 0; i -= 1) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [candidates[i], candidates[j]] = [candidates[j], candidates[i]];
+  }
+
+  const pickCandidate = () => {
+    for (const c of candidates) {
+      const k = `${c.x},${c.y}`;
+      if (!used.has(k)) {
+        used.add(k);
+        return c;
+      }
+    }
+    return null;
+  };
+
+  const movers = [];
+  const sawCount = 1 + Math.floor(levelCfg.level / 2);
+  for (let i = 0; i < sawCount; i += 1) {
+    const pos = pickCandidate();
+    if (!pos) break;
+    const horizClear =
+      (pos.x + 1 < width && grid[pos.y][pos.x + 1] === 0) ||
+      (pos.x - 1 >= 0 && grid[pos.y][pos.x - 1] === 0);
+    const vx = horizClear && i % 2 === 0 ? 1 : 0;
+    const vy = vx === 0 ? 1 : 0;
+    movers.push({
+      id: `mv_saw_${i + 1}`,
+      kind: 'saw',
+      x: pos.x,
+      y: pos.y,
+      vx,
+      vy,
+      hp: 99,
+      maxHp: 99,
+      stepMs: Math.max(320, 620 - levelCfg.level * 55),
+      lastStepAt: 0,
+      frozenUntil: 0,
+      stunUntil: 0,
+    });
+  }
+
+  const stalkerCount = levelCfg.level >= 4 ? 2 : 1;
+  for (let i = 0; i < stalkerCount; i += 1) {
+    const pos = pickCandidate();
+    if (!pos) break;
+    movers.push({
+      id: `mv_stalker_${i + 1}`,
+      kind: 'stalker',
+      x: pos.x,
+      y: pos.y,
+      vx: -1,
+      vy: 0,
+      hp: 2,
+      maxHp: 2,
+      stepMs: Math.max(540, 960 - levelCfg.level * 75),
+      lastStepAt: 0,
+      frozenUntil: 0,
+      stunUntil: 0,
+    });
+  }
+
+  if (levelCfg.level >= 2) {
+    const sweeperCount = levelCfg.level >= 4 ? 2 : 1;
+    for (let i = 0; i < sweeperCount; i += 1) {
+      const pos = pickCandidate();
+      if (!pos) break;
+      const vx = i % 2 === 1 ? 1 : 0;
+      const vy = vx === 0 ? 1 : 0;
+      movers.push({
+        id: `mv_sweeper_${i + 1}`,
+        kind: 'sweeper',
+        x: pos.x,
+        y: pos.y,
+        vx,
+        vy,
+        hp: 99,
+        maxHp: 99,
+        stepMs: Math.max(260, 440 - levelCfg.level * 30),
+        lastStepAt: 0,
+        frozenUntil: 0,
+        stunUntil: 0,
+      });
+    }
+  }
+
+  return movers;
 }
 
 // ---------------------------------------------------------------------------
@@ -733,6 +1087,7 @@ function serializeRoomSummary(room) {
     isPrivate: room.isPrivate,
     memoryDepth: room.memoryDepth,
     startLevel: room.startLevel,
+    startingLives: room.startingLives,
     state: room.state,
     hostUserId: room.hostUserId,
     playerCount: room.members.size,
@@ -781,6 +1136,7 @@ function serializeRoomState(room) {
     isPrivate: room.isPrivate,
     memoryDepth: room.memoryDepth,
     startLevel: room.startLevel,
+    startingLives: room.startingLives,
     state: room.state,
     hostUserId: room.hostUserId,
     lobbyWidth: LOBBY_WIDTH,
@@ -807,32 +1163,54 @@ function broadcastRoomState(room) {
   io.to(`room:${room.code}`).emit('room_state', serializeRoomState(room));
 }
 
-function serializeMatchState(room) {
+function serializeMatchState(room, viewerUserId = null) {
   if (!room.match) return null;
   const m = room.match;
   const now = Date.now();
   const remainingSec = Math.max(0, Math.ceil((m.stageDeadlineAt - now) / 1000));
+  const viewerPlayer = viewerUserId != null ? m.players.get(viewerUserId) : null;
 
   const players = Array.from(m.players.values())
-    .map((p) => ({
-      userId: p.userId,
-      username: p.username,
-      avatarId: p.avatarId,
-      isBot: Boolean(p.isBot),
-      x: p.x,
-      y: p.y,
-      facing: p.facing,
-      status: p.status,
-      score: p.score,
-      streak: p.streak,
-      maxStreak: p.maxStreak,
-      shards: p.shards,
-      shields: p.shields,
-      firstFinishes: p.firstFinishes,
-      dwellMs: p.status === 'alive' ? Math.max(0, now - p.tileEnteredAt) : 0,
-      actionHistory: p.actionHistory.slice(-8),
-      eliminatedReason: p.eliminatedReason,
-    }))
+    .map((p) => {
+      const isInvisible = p.status === 'alive' && p.invisibleUntil > now;
+      const hiddenFromViewer = Boolean(
+        isInvisible && viewerUserId != null && p.userId !== viewerUserId
+      );
+      return {
+        userId: p.userId,
+        username: p.username,
+        avatarId: p.avatarId,
+        isBot: Boolean(p.isBot),
+        x: hiddenFromViewer ? -1 : p.x,
+        y: hiddenFromViewer ? -1 : p.y,
+        facing: hiddenFromViewer ? 'E' : p.facing,
+        status: p.status,
+        score: p.score,
+        streak: p.streak,
+        maxStreak: p.maxStreak,
+        shards: p.shards,
+        shields: p.shields,
+        hp: p.hp,
+        maxHp: p.maxHp,
+        lives: p.lives,
+        coinsCollected: p.coinsCollected,
+        eliminations: p.eliminations,
+        firstFinishes: p.firstFinishes,
+        dwellMs: p.status === 'alive' ? Math.max(0, now - Math.max(now - 60000, p.tileEnteredAt)) : 0,
+        actionHistory: hiddenFromViewer ? [] : p.actionHistory.slice(-8),
+        eliminatedReason: p.eliminatedReason,
+        isGuarded: p.guardUntil > now,
+        guardRemainingMs: Math.max(0, p.guardUntil - now),
+        isInvisible,
+        invisibleRemainingMs: Math.max(0, p.invisibleUntil - now),
+        isFlashing: p.flashUntil > now,
+        flashRemainingMs: Math.max(0, p.flashUntil - now),
+        isFrozen: p.frozenUntil > now,
+        frozenRemainingMs: Math.max(0, p.frozenUntil - now),
+        isInvuln: p.invulnUntil > now,
+        hiddenFromViewer,
+      };
+    })
     .sort((a, b) => {
       if (b.score !== a.score) return b.score - a.score;
       return b.streak - a.streak;
@@ -849,6 +1227,7 @@ function serializeMatchState(room) {
     shiftingPortals: m.levelCfg.shiftingPortals,
     activePortalIndex: m.activePortalIndex,
     activeModifiers: m.activeModifiers,
+    startingLives: m.startingLives,
     width: m.map.width,
     height: m.map.height,
     grid: m.map.grid,
@@ -857,7 +1236,45 @@ function serializeMatchState(room) {
     portalsUnlocked: m.map.portalsUnlocked,
     shards: m.map.shards,
     powerups: m.map.powerups,
+    items: m.map.items || [],
     hazards: m.hazards,
+    movers: (m.movers || []).map((mv) => ({
+      id: mv.id,
+      kind: mv.kind,
+      x: mv.x,
+      y: mv.y,
+      vx: mv.vx,
+      vy: mv.vy,
+      hp: mv.hp,
+      maxHp: mv.maxHp,
+      isFrozen: mv.frozenUntil > now,
+      frozenRemainingMs: Math.max(0, mv.frozenUntil - now),
+    })),
+    bombs: (m.bombs || []).map((b) => ({
+      id: b.id,
+      ownerId: b.ownerId,
+      ownerUsername: b.ownerUsername,
+      mode: b.mode,
+      tier: b.tier,
+      fromX: b.fromX,
+      fromY: b.fromY,
+      x: b.x,
+      y: b.y,
+      placedAt: b.placedAt,
+      landedAt: b.landedAt,
+      detonateAt: b.detonateAt,
+    })),
+    projectiles: (m.projectiles || []).map((pr) => ({
+      id: pr.id,
+      ownerId: pr.ownerId,
+      x: pr.x,
+      y: pr.y,
+      dx: pr.dx,
+      dy: pr.dy,
+      tier: pr.tier,
+    })),
+    viewerCoins: viewerPlayer && !viewerPlayer.isBot ? viewerPlayer.walletCoins : null,
+    viewerInventory: viewerPlayer && !viewerPlayer.isBot ? viewerPlayer.inventory : null,
     hurryUpActive: m.hurryUpActive,
     remainingSec,
     ended: m.ended,
@@ -866,9 +1283,23 @@ function serializeMatchState(room) {
   };
 }
 
+function emitToRoomMembersViewerScoped(room, eventName) {
+  if (!room || !room.match) return;
+  for (const member of room.members.values()) {
+    if (member.isBot) continue;
+    const live = onlineUsers.get(member.userId);
+    if (!live) continue;
+    const payload = serializeMatchState(room, member.userId);
+    for (const sock of live.sockets) {
+      if (sock.data.roomCode === room.code) {
+        sock.emit(eventName, payload);
+      }
+    }
+  }
+}
+
 function broadcastMatchState(room) {
-  if (!room.match) return;
-  io.to(`room:${room.code}`).emit('match_state', serializeMatchState(room));
+  emitToRoomMembersViewerScoped(room, 'match_state');
 }
 
 function syncMemberPresenceStatus(room) {
@@ -915,7 +1346,9 @@ function endMatch(room, reason = 'completed') {
     status: p.status,
     maxStreak: p.maxStreak,
     shards: p.shards,
+    eliminations: p.eliminations || 0,
     firstFinishes: p.firstFinishes,
+    coinsCollected: p.coinsCollected || 0,
     highestLevel: room.match.level,
   }));
 
@@ -924,13 +1357,24 @@ function endMatch(room, reason = 'completed') {
     return b.maxStreak - a.maxStreak;
   });
 
+  // Floor coins were already credited live during the match; pass 0 here so only score->coin rewards add cleanly.
   const dbOutcome = db.recordMatchOutcome({
     roomCode: room.code,
     memoryDepth: room.match.memoryDepth,
     modifiers: room.match.activeModifiers,
     durationSec,
-    participants,
+    participants: participants.map((p) => ({ ...p, coinsCollected: 0 })),
   });
+
+  for (const p of room.match.players.values()) {
+    if (p.isBot) continue;
+    const refreshed = db.getUserById(p.userId);
+    if (refreshed) {
+      p.walletCoins = refreshed.coins;
+      p.inventory = refreshed.inventory;
+      emitWalletSync(p.userId, refreshed);
+    }
+  }
 
   const outcome = {
     matchId: dbOutcome ? dbOutcome.matchId : null,
@@ -1048,141 +1492,260 @@ function spawnHazardsForStage(room, type, count, targetAliveBias = true) {
   }
 }
 
-function eliminateOrShieldPlayer(room, player, reasonText, eventName, extraPayload = {}) {
+function creditPlayerCoins(player, amount) {
+  const gain = Math.max(0, Math.round(Number(amount) || 0));
+  if (!player || gain <= 0) return null;
+  player.coinsCollected = (player.coinsCollected || 0) + gain;
+  if (player.isBot) return null;
+  const updated = db.adjustUserCoinsAndInventory(player.userId, ({ coins, inventory }) => ({
+    coins: coins + gain,
+    inventory,
+  }));
+  player.walletCoins = updated.coins;
+  player.inventory = updated.inventory;
+  emitWalletSync(player.userId, updated);
+  return updated;
+}
+
+function grantPlayerInventoryCharge(player, powerupId, delta = 1) {
+  const gain = Math.max(1, Math.round(Number(delta) || 1));
+  if (!player || player.isBot) return null;
+  const updated = db.adjustUserCoinsAndInventory(player.userId, ({ coins, inventory }) => {
+    const nextInv = {
+      tiers: { ...inventory.tiers },
+      charges: { ...inventory.charges },
+    };
+    nextInv.charges[powerupId] = (Number(nextInv.charges[powerupId]) || 0) + gain;
+    return { coins, inventory: nextInv };
+  });
+  player.walletCoins = updated.coins;
+  player.inventory = updated.inventory;
+  emitWalletSync(player.userId, updated);
+  return updated;
+}
+
+function damageOrEliminatePlayer(room, player, opts = {}) {
   const m = room.match;
-  if (!m || player.status !== 'alive') return false;
+  if (!m || !player || player.status !== 'alive') {
+    return { hit: false, eliminated: false };
+  }
+
+  const now = Date.now();
+  const {
+    dmg = 99,
+    source = 'hazard',
+    reasonText = 'Eliminated!',
+    eventName = 'hazard_hit',
+    attacker = null,
+    extraPayload = {},
+  } = opts;
+
+  if (player.guardUntil > now || player.invulnUntil > now) {
+    if (source === 'sinkhole' || source === 'chasm') {
+      player.tileEnteredAt = now;
+    }
+    if (source === 'predator') {
+      player.actionHistory = extraPayload.dir ? [extraPayload.dir] : [];
+    }
+    io.to(`room:${room.code}`).emit('guard_blocked', {
+      userId: player.userId,
+      username: player.username,
+      x: player.x,
+      y: player.y,
+      source,
+    });
+    return { hit: false, eliminated: false, guarded: true };
+  }
 
   if (player.shields > 0) {
     player.shields -= 1;
-    player.tileEnteredAt = Date.now();
+    player.tileEnteredAt = now;
+    if (source === 'predator') {
+      player.actionHistory = extraPayload.dir ? [extraPayload.dir] : [];
+    }
     io.to(`room:${room.code}`).emit('shield_broken', {
       userId: player.userId,
       username: player.username,
       x: player.x,
       y: player.y,
-      source: extraPayload.kind || eventName,
+      source: extraPayload.kind || source || eventName,
     });
-    return false;
+    return { hit: false, eliminated: false, shieldSaved: true };
+  }
+
+  if (dmg < 99) {
+    player.hp = Math.max(0, (player.hp || 3) - dmg);
+    io.to(`room:${room.code}`).emit('player_damaged', {
+      userId: player.userId,
+      username: player.username,
+      x: player.x,
+      y: player.y,
+      hp: player.hp,
+      maxHp: player.maxHp || 3,
+      dmg,
+      source,
+      byUserId: attacker ? attacker.userId : null,
+      byUsername: attacker ? attacker.username : null,
+    });
+    if (player.hp > 0) {
+      return { hit: true, eliminated: false, hp: player.hp };
+    }
+  } else {
+    player.hp = 0;
+  }
+
+  player.lives = Math.max(0, (player.lives != null ? player.lives : 1) - 1);
+  if (player.lives > 0) {
+    player.hp = player.maxHp || 3;
+    player.invulnUntil = now + 2200;
+    player.tileEnteredAt = now + 1200;
+    if (source === 'predator') {
+      player.actionHistory = extraPayload.dir ? [extraPayload.dir] : [];
+    }
+    io.to(`room:${room.code}`).emit('life_saved', {
+      userId: player.userId,
+      username: player.username,
+      x: player.x,
+      y: player.y,
+      remainingLives: player.lives,
+      source,
+      reasonText,
+    });
+    return { hit: true, eliminated: false, lifeSaved: true, lives: player.lives };
   }
 
   player.status = 'ghost';
   player.streak = 0;
   player.eliminatedReason = reasonText;
+
+  if (attacker && attacker.userId !== player.userId) {
+    attacker.eliminations = (attacker.eliminations || 0) + 1;
+    attacker.score += 150;
+    creditPlayerCoins(attacker, 40);
+  }
+
   io.to(`room:${room.code}`).emit(eventName, {
     userId: player.userId,
     username: player.username,
     avatarId: player.avatarId,
     x: player.x,
     y: player.y,
+    reasonText,
+    byUserId: attacker ? attacker.userId : null,
+    byUsername: attacker ? attacker.username : null,
     ...extraPayload,
   });
-  return true;
+  return { hit: true, eliminated: true };
 }
 
-function executePlayerMove(room, player, dir) {
+function eliminateOrShieldPlayer(room, player, reasonText, eventName, extraPayload = {}) {
+  const res = damageOrEliminatePlayer(room, player, {
+    dmg: 99,
+    source: extraPayload.kind || 'hazard',
+    reasonText,
+    eventName,
+    extraPayload,
+  });
+  return Boolean(res.eliminated);
+}
+
+function collectMapItem(room, player, item) {
+  if (!item || item.collected) return null;
+  item.collected = true;
   const m = room.match;
-  if (!m || m.ended || m.transitioning || player.status !== 'alive') {
-    return { ok: false, error: 'Cannot move right now.' };
-  }
-  const delta = DIRS[dir];
-  if (!delta) return { ok: false, error: 'Invalid direction.' };
+  const levelCfg = m.levelCfg;
+  let rewardSummary = '';
 
+  if (item.type === 'coin' || item.type === 'cashbag') {
+    const gain = Math.max(10, Number(item.value) || 25);
+    player.score += Math.round(gain * 0.5);
+    creditPlayerCoins(player, gain);
+    rewardSummary = `+$${gain}`;
+  } else if (item.type === 'life') {
+    player.lives = Math.min(5, (player.lives || 1) + 1);
+    player.hp = player.maxHp || 3;
+    player.score += 50;
+    rewardSummary = '+1 Life & Full HP';
+  } else if (item.type === 'crate') {
+    const pool = ['bullets', 'flash', 'invisible', 'guard', 'bomb', 'magnet', 'freeze', 'swap'];
+    const pickedId = pool[Math.floor(Math.random() * pool.length)];
+    const catItem = db.POWERUP_MAP.get(pickedId);
+    const grantCount = pickedId === 'bullets' ? 3 : 1;
+    grantPlayerInventoryCharge(player, pickedId, grantCount);
+    creditPlayerCoins(player, 45);
+    player.score += Math.round(60 * levelCfg.scoreMult);
+    rewardSummary = `+${grantCount} ${catItem ? catItem.name : pickedId} & +$45`;
+  }
+
+  io.to(`room:${room.code}`).emit('item_collected', {
+    itemId: item.id,
+    type: item.type,
+    x: item.x,
+    y: item.y,
+    userId: player.userId,
+    username: player.username,
+    value: item.value,
+    rewardSummary,
+  });
+  return rewardSummary;
+}
+
+function resolveTileEnter(room, player) {
+  const m = room.match;
+  if (!m || player.status !== 'alive') {
+    return { eliminated: false, shardPicked: false, escaped: false, portalLockedHint: false };
+  }
+  const { map, levelCfg, activeModifiers } = m;
+  const nx = player.x;
+  const ny = player.y;
   const now = Date.now();
-  const minCooldown = player.isBot ? 260 : 85;
-  if (now - player.lastMoveAt < minCooldown) {
-    return { ok: false, error: 'Move rate limited.' };
-  }
-  player.lastMoveAt = now;
-
-  const oldX = player.x;
-  const oldY = player.y;
-  const nx = oldX + delta.dx;
-  const ny = oldY + delta.dy;
-  const { map, memoryDepth, levelCfg, activeModifiers } = m;
-
-  if (nx < 0 || nx >= map.width || ny < 0 || ny >= map.height || map.grid[ny][nx] === 1) {
-    player.facing = dir;
-    broadcastMatchState(room);
-    return { ok: false, blocked: true };
-  }
-
-  // Crumble old slab when stepping off it
-  if (map.grid[oldY][oldX] === 4) {
-    map.grid[oldY][oldX] = 5;
-    io.to(`room:${room.code}`).emit('tile_collapsed', { x: oldX, y: oldY });
-  }
-
-  player.x = nx;
-  player.y = ny;
-  player.facing = dir;
-  player.tileEnteredAt = now;
 
   // Stepping into collapsed abyssal chasm
   if (map.grid[ny][nx] === 5) {
-    const eliminated = eliminateOrShieldPlayer(
-      room,
-      player,
-      'Fell into collapsed chasm!',
-      'player_swallowed',
-      { kind: 'chasm' }
-    );
-    broadcastMatchState(room);
-    if (eliminated) checkStageCompletion(room);
-    return { ok: true, eliminated, swallowed: eliminated };
-  }
-
-  // Check "Never Repeat Yourself" pattern rule
-  const violation = checkMoveViolation(
-    player.actionHistory,
-    dir,
-    memoryDepth,
-    activeModifiers,
-    levelCfg.deepEcho
-  );
-
-  if (violation.violated) {
-    if (player.shields > 0) {
-      player.shields -= 1;
-      player.actionHistory = [dir];
-      io.to(`room:${room.code}`).emit('shield_broken', {
-        userId: player.userId,
-        username: player.username,
-        x: nx,
-        y: ny,
-        source: 'predator',
-      });
-      broadcastMatchState(room);
-      return { ok: true, eliminated: false, shieldSaved: true };
-    }
-
-    player.status = 'ghost';
-    player.streak = 0;
-    player.eliminatedReason = violation.patternLabel;
-
-    io.to(`room:${room.code}`).emit('predator_strike', {
-      userId: player.userId,
-      username: player.username,
-      avatarId: player.avatarId,
-      x: nx,
-      y: ny,
-      dir,
-      reason: violation.reason,
-      patternLabel: violation.patternLabel,
-      historyTail: player.actionHistory.slice(-4),
+    const dmgRes = damageOrEliminatePlayer(room, player, {
+      dmg: 99,
+      source: 'chasm',
+      reasonText: 'Fell into collapsed chasm!',
+      eventName: 'player_swallowed',
+      extraPayload: { kind: 'chasm' },
     });
-
-    broadcastMatchState(room);
-    checkStageCompletion(room);
-    return { ok: true, eliminated: true, patternLabel: violation.patternLabel };
+    return {
+      eliminated: Boolean(dmgRes.eliminated),
+      swallowed: Boolean(dmgRes.eliminated),
+      shardPicked: false,
+      escaped: false,
+      portalLockedHint: false,
+    };
   }
 
-  player.actionHistory.push(dir);
-  player.streak += 1;
-  if (player.streak > player.maxStreak) player.maxStreak = player.streak;
-
-  const depthMultiplier = memoryDepth === 2 ? 1.5 : 1;
-  const stepPoints = Math.round((10 + Math.min(player.streak * 2, 30)) * depthMultiplier * levelCfg.scoreMult);
-  player.score += stepPoints;
+  // Contact with moving lethal objects after grace period
+  if (now >= m.hazardGraceUntil && Array.isArray(m.movers)) {
+    for (const mv of m.movers) {
+      if (mv.frozenUntil > now || mv.stunUntil > now || mv.hp <= 0) continue;
+      if (mv.x === nx && mv.y === ny) {
+        const dmgRes = damageOrEliminatePlayer(room, player, {
+          dmg: 99,
+          source: mv.kind,
+          reasonText:
+            mv.kind === 'saw'
+              ? 'Shredded by Rolling Sawblade!'
+              : mv.kind === 'stalker'
+              ? 'Devoured by Subterranean Stalker!'
+              : 'Incinerated by Magma Sweeper!',
+          eventName: 'mover_hit',
+          extraPayload: { kind: mv.kind, moverId: mv.id },
+        });
+        if (dmgRes.eliminated) {
+          return {
+            eliminated: true,
+            shardPicked: false,
+            escaped: false,
+            portalLockedHint: false,
+          };
+        }
+      }
+    }
+  }
 
   // Relay Key Switch activation
   for (const keyObj of map.keys) {
@@ -1205,7 +1768,7 @@ function executePlayerMove(room, player, dir) {
     }
   }
 
-  // Echo Shard pickup
+  // Echo Shard pickup (+3 bullets ammo bonus)
   let shardPicked = false;
   for (const shard of map.shards) {
     if (!shard.collected && shard.x === nx && shard.y === ny) {
@@ -1213,12 +1776,14 @@ function executePlayerMove(room, player, dir) {
       player.shards += 1;
       const shardPts = Math.round((activeModifiers.includes('rich_vein') ? 100 : 75) * levelCfg.scoreMult);
       player.score += shardPts;
+      grantPlayerInventoryCharge(player, 'bullets', 3);
       shardPicked = true;
       io.to(`room:${room.code}`).emit('shard_collected', {
         shardId: shard.id,
         userId: player.userId,
         username: player.username,
         points: shardPts,
+        bulletsGained: 3,
         x: nx,
         y: ny,
       });
@@ -1226,7 +1791,7 @@ function executePlayerMove(room, player, dir) {
     }
   }
 
-  // Power-Up pickup
+  // Legacy floor relic powerups
   for (const pwr of map.powerups) {
     if (!pwr.collected && pwr.x === nx && pwr.y === ny) {
       pwr.collected = true;
@@ -1237,15 +1802,26 @@ function executePlayerMove(room, player, dir) {
       } else if (pwr.type === 'quake') {
         spawnHazardsForStage(room, 'sky', 3, true);
       }
+      creditPlayerCoins(player, 20);
       io.to(`room:${room.code}`).emit('powerup_collected', {
         powerupId: pwr.id,
         type: pwr.type,
         userId: player.userId,
         username: player.username,
+        coinsGained: 20,
         x: nx,
         y: ny,
       });
       break;
+    }
+  }
+
+  // Map Loot Pickups (Coins, Cashbags, Life Hearts, Crates)
+  if (Array.isArray(map.items)) {
+    for (const item of map.items) {
+      if (!item.collected && item.x === nx && item.y === ny) {
+        collectMapItem(room, player, item);
+      }
     }
   }
 
@@ -1257,9 +1833,7 @@ function executePlayerMove(room, player, dir) {
     const portalIsActive =
       !levelCfg.shiftingPortals || portalIdx === -1 || portalIdx === m.activePortalIndex;
 
-    if (!map.portalsUnlocked) {
-      portalLockedHint = true;
-    } else if (!portalIsActive) {
+    if (!map.portalsUnlocked || !portalIsActive) {
       portalLockedHint = true;
     } else {
       player.status = 'escaped';
@@ -1291,7 +1865,6 @@ function executePlayerMove(room, player, dir) {
         y: ny,
       });
 
-      // Trigger 15s Hurry-Up Collapse when 1st operative finishes and rivals remain alive
       const othersAlive = Array.from(m.players.values()).some((p) => p.status === 'alive');
       if (m.escapeCount === 1 && othersAlive && !m.hurryUpActive && remaining > 15) {
         m.hurryUpActive = true;
@@ -1304,30 +1877,847 @@ function executePlayerMove(room, player, dir) {
     }
   }
 
+  return { eliminated: false, shardPicked, escaped, portalLockedHint };
+}
+
+function executePlayerMove(room, player, dir) {
+  const m = room.match;
+  if (!m || m.ended || m.transitioning || player.status !== 'alive') {
+    return { ok: false, error: 'Cannot move right now.' };
+  }
+  const delta = DIRS[dir];
+  if (!delta) return { ok: false, error: 'Invalid direction.' };
+
+  const now = Date.now();
+  if (player.frozenUntil > now) {
+    return { ok: false, error: 'Frozen by Cryo Pulse!' };
+  }
+
+  const minCooldown = player.isBot ? 260 : player.flashUntil > now ? 45 : 85;
+  if (now - player.lastMoveAt < minCooldown) {
+    return { ok: false, error: 'Move rate limited.' };
+  }
+  player.lastMoveAt = now;
+
+  const oldX = player.x;
+  const oldY = player.y;
+  const nx = oldX + delta.dx;
+  const ny = oldY + delta.dy;
+  const { map, memoryDepth, levelCfg, activeModifiers } = m;
+
+  if (nx < 0 || nx >= map.width || ny < 0 || ny >= map.height || map.grid[ny][nx] === 1) {
+    player.facing = dir;
+    broadcastMatchState(room);
+    return { ok: false, blocked: true };
+  }
+
+  // Crumble old slab when stepping off it
+  if (map.grid[oldY][oldX] === 4) {
+    map.grid[oldY][oldX] = 5;
+    io.to(`room:${room.code}`).emit('tile_collapsed', { x: oldX, y: oldY });
+  }
+
+  player.x = nx;
+  player.y = ny;
+  player.facing = dir;
+  player.tileEnteredAt = now;
+
+  if (map.grid[ny][nx] === 5) {
+    const res = resolveTileEnter(room, player);
+    broadcastMatchState(room);
+    if (res.eliminated) checkStageCompletion(room);
+    return { ok: true, eliminated: res.eliminated, swallowed: res.eliminated };
+  }
+
+  // Check "Never Repeat Yourself" pattern rule
+  const violation = checkMoveViolation(
+    player.actionHistory,
+    dir,
+    memoryDepth,
+    activeModifiers,
+    levelCfg.deepEcho
+  );
+
+  if (violation.violated) {
+    const dmgRes = damageOrEliminatePlayer(room, player, {
+      dmg: 99,
+      source: 'predator',
+      reasonText: violation.patternLabel,
+      eventName: 'predator_strike',
+      extraPayload: {
+        dir,
+        reason: violation.reason,
+        patternLabel: violation.patternLabel,
+        historyTail: player.actionHistory.slice(-4),
+      },
+    });
+    broadcastMatchState(room);
+    if (dmgRes.eliminated) {
+      checkStageCompletion(room);
+      return { ok: true, eliminated: true, patternLabel: violation.patternLabel };
+    }
+    if (dmgRes.shieldSaved || dmgRes.guarded || dmgRes.lifeSaved) {
+      return {
+        ok: true,
+        eliminated: false,
+        shieldSaved: Boolean(dmgRes.shieldSaved),
+        guarded: Boolean(dmgRes.guarded),
+        lifeSaved: Boolean(dmgRes.lifeSaved),
+      };
+    }
+  }
+
+  player.actionHistory.push(dir);
+  player.streak += 1;
+  if (player.streak > player.maxStreak) player.maxStreak = player.streak;
+
+  const depthMultiplier = memoryDepth === 2 ? 1.5 : 1;
+  const stepPoints = Math.round((10 + Math.min(player.streak * 2, 30)) * depthMultiplier * levelCfg.scoreMult);
+  player.score += stepPoints;
+
+  const enterRes = resolveTileEnter(room, player);
   broadcastMatchState(room);
-  if (escaped) checkStageCompletion(room);
+  if (enterRes.eliminated || enterRes.escaped) checkStageCompletion(room);
   return {
     ok: true,
-    eliminated: false,
-    shardPicked,
-    escaped,
-    portalLockedHint,
+    eliminated: enterRes.eliminated,
+    shardPicked: enterRes.shardPicked,
+    escaped: enterRes.escaped,
+    portalLockedHint: enterRes.portalLockedHint,
     score: player.score,
   };
+}
+
+function consumeOrAutoBuyPowerup(player, powerupId) {
+  const item = db.POWERUP_MAP.get(powerupId);
+  if (!item) {
+    const err = new Error('Unknown power-up.');
+    err.statusCode = 400;
+    throw err;
+  }
+  if (player.isBot) {
+    return { tier: 1, autoBought: false, costPaid: 0, remainingCharges: 99 };
+  }
+
+  let meta = null;
+  const updatedUser = db.adjustUserCoinsAndInventory(player.userId, ({ coins, inventory }) => {
+    const nextInv = {
+      tiers: { ...inventory.tiers },
+      charges: { ...inventory.charges },
+    };
+    const tier = Math.max(1, Math.min(item.maxTier, Number(nextInv.tiers[powerupId]) || 1));
+    const curCharges = Number(nextInv.charges[powerupId]) || 0;
+
+    if (curCharges >= 1) {
+      nextInv.charges[powerupId] = curCharges - 1;
+      meta = { tier, autoBought: false, costPaid: 0, remainingCharges: nextInv.charges[powerupId] };
+      return { coins, inventory: nextInv };
+    }
+
+    const price = getChargePrice(item, tier);
+    if (coins < price) {
+      const err = new Error(`Out of ${item.name} charges (need $${price}, have $${coins}).`);
+      err.statusCode = 400;
+      throw err;
+    }
+    const ammoGain = getAmmoPerBuy(item, tier);
+    nextInv.charges[powerupId] = Math.max(0, ammoGain - 1);
+    meta = {
+      tier,
+      autoBought: true,
+      costPaid: price,
+      ammoGain,
+      remainingCharges: nextInv.charges[powerupId],
+    };
+    return { coins: coins - price, inventory: nextInv };
+  });
+
+  player.walletCoins = updatedUser.coins;
+  player.inventory = updatedUser.inventory;
+  emitWalletSync(player.userId, updatedUser);
+  return meta;
+}
+
+function executeFlashDashTo(room, player, rawTx, rawTy, ignoreFlashWindow = false) {
+  const m = room.match;
+  if (!m || m.ended || m.transitioning || player.status !== 'alive') {
+    return { ok: false, error: 'Cannot Flash Dash right now.' };
+  }
+  const now = Date.now();
+  if (!ignoreFlashWindow && player.flashUntil <= now) {
+    return { ok: false, error: 'Flash Dash is not active.' };
+  }
+  if (player.frozenUntil > now) {
+    return { ok: false, error: 'Frozen by Cryo Pulse!' };
+  }
+  if (now - player.lastFlashAt < 140) {
+    return { ok: false, error: 'Dash cooldown.' };
+  }
+
+  const tier =
+    player.inventory && player.inventory.tiers ? Number(player.inventory.tiers.flash) || 1 : 1;
+  const maxDist = tier === 1 ? 7 : tier === 2 ? 12 : 99;
+  const tx = Math.max(0, Math.min(m.map.width - 1, Math.round(Number(rawTx))));
+  const ty = Math.max(0, Math.min(m.map.height - 1, Math.round(Number(rawTy))));
+  if (!Number.isFinite(tx) || !Number.isFinite(ty)) {
+    return { ok: false, error: 'Invalid target coordinates.' };
+  }
+  const dist = Math.abs(tx - player.x) + Math.abs(ty - player.y);
+  if (dist > maxDist) {
+    return { ok: false, error: `Target too far (max ${maxDist} tiles).` };
+  }
+  const tile = m.map.grid[ty][tx];
+  if (tile === 1 || tile === 5) {
+    return { ok: false, error: 'Cannot dash into a stone pillar or chasm.' };
+  }
+
+  const fromX = player.x;
+  const fromY = player.y;
+  const dx = tx - fromX;
+  const dy = ty - fromY;
+  if (Math.abs(dx) >= Math.abs(dy)) {
+    if (dx > 0) player.facing = 'E';
+    else if (dx < 0) player.facing = 'W';
+  } else if (dy > 0) {
+    player.facing = 'S';
+  } else if (dy < 0) {
+    player.facing = 'N';
+  }
+
+  player.lastFlashAt = now;
+  player.x = tx;
+  player.y = ty;
+  player.tileEnteredAt = now;
+  if (tier >= 2) {
+    player.actionHistory = [];
+  }
+
+  io.to(`room:${room.code}`).emit('player_flashed', {
+    userId: player.userId,
+    username: player.username,
+    fromX,
+    fromY,
+    toX: tx,
+    toY: ty,
+    tier,
+    flashUntil: player.flashUntil,
+  });
+
+  const enterRes = resolveTileEnter(room, player);
+  broadcastMatchState(room);
+  if (enterRes.eliminated || enterRes.escaped) checkStageCompletion(room);
+  return { ok: true, toX: tx, toY: ty, escaped: enterRes.escaped };
+}
+
+function executeUsePowerup(room, player, payload = {}) {
+  const m = room.match;
+  if (!m || m.ended || m.transitioning) {
+    return { ok: false, error: 'Match not active.' };
+  }
+  const powerupId = String(payload.powerupId || payload.id || '').trim();
+  const now = Date.now();
+
+  if (player.status === 'ghost' && powerupId !== 'life') {
+    return { ok: false, error: 'Only Revival Heart can be used while eliminated.' };
+  }
+  if (player.status === 'escaped') {
+    return { ok: false, error: 'Already escaped this cavern.' };
+  }
+
+  const meta = consumeOrAutoBuyPowerup(player, powerupId);
+  const tier = meta.tier;
+
+  if (powerupId === 'bullets') {
+    const dir = DIRS[String(payload.dir || '').toUpperCase()]
+      ? String(payload.dir).toUpperCase()
+      : player.facing || 'E';
+    player.facing = dir;
+    const d = DIRS[dir];
+    const perpX = d.dy !== 0 ? 1 : 0;
+    const perpY = d.dx !== 0 ? 1 : 0;
+
+    const addProj = (sx, sy, vx, vy) => {
+      m.projectiles.push({
+        id: `pr_${crypto.randomBytes(4).toString('hex')}`,
+        ownerId: player.userId,
+        ownerUsername: player.username,
+        x: sx,
+        y: sy,
+        dx: vx,
+        dy: vy,
+        dmg: 1,
+        tier,
+        distLeft: tier === 1 ? 10 : tier === 2 ? 12 : 14,
+      });
+    };
+
+    addProj(player.x + d.dx * 0.25, player.y + d.dy * 0.25, d.dx, d.dy);
+    if (tier === 2) {
+      const fx = Math.round(player.x + perpX);
+      const fy = Math.round(player.y + perpY);
+      if (fx >= 0 && fx < m.map.width && fy >= 0 && fy < m.map.height && m.map.grid[fy][fx] !== 1) {
+        addProj(fx + d.dx * 0.25, fy + d.dy * 0.25, d.dx, d.dy);
+      }
+    } else if (tier >= 3) {
+      addProj(player.x + d.dx * 0.2, player.y + d.dy * 0.2, d.dx * 0.92 + perpX * 0.38, d.dy * 0.92 + perpY * 0.38);
+      addProj(player.x + d.dx * 0.2, player.y + d.dy * 0.2, d.dx * 0.92 - perpX * 0.38, d.dy * 0.92 - perpY * 0.38);
+    }
+
+    io.to(`room:${room.code}`).emit('projectile_fired', {
+      ownerId: player.userId,
+      username: player.username,
+      x: player.x,
+      y: player.y,
+      dir,
+      tier,
+    });
+  } else if (powerupId === 'flash') {
+    const durationMs = tier === 1 ? 2000 : tier === 2 ? 3000 : 4000;
+    player.flashUntil = now + durationMs;
+    player.tileEnteredAt = now;
+    if (tier >= 2) player.actionHistory = [];
+    io.to(`room:${room.code}`).emit('flash_activated', {
+      userId: player.userId,
+      username: player.username,
+      durationMs,
+      expiresAt: player.flashUntil,
+      tier,
+    });
+    if (payload.tx != null && payload.ty != null) {
+      return {
+        ...executeFlashDashTo(room, player, payload.tx, payload.ty, true),
+        meta,
+      };
+    }
+  } else if (powerupId === 'invisible') {
+    const durationMs = tier === 1 ? 5000 : tier === 2 ? 7500 : 10000;
+    player.invisibleUntil = now + durationMs;
+    io.to(`room:${room.code}`).emit('cloak_activated', {
+      userId: player.userId,
+      durationMs,
+      expiresAt: player.invisibleUntil,
+      tier,
+    });
+  } else if (powerupId === 'guard') {
+    const durationMs = tier === 1 ? 5000 : tier === 2 ? 7500 : 10000;
+    player.guardUntil = now + durationMs;
+    player.tileEnteredAt = now;
+    io.to(`room:${room.code}`).emit('guard_activated', {
+      userId: player.userId,
+      username: player.username,
+      durationMs,
+      expiresAt: player.guardUntil,
+      tier,
+    });
+  } else if (powerupId === 'bomb') {
+    const mode = payload.mode === 'throw' || payload.tx != null ? 'throw' : 'drop';
+    const maxThrowDist = tier === 1 ? 4 : tier === 2 ? 6 : 9;
+    let bx = player.x;
+    let by = player.y;
+
+    if (mode === 'throw') {
+      if (payload.tx != null && payload.ty != null && Number.isFinite(Number(payload.tx)) && Number.isFinite(Number(payload.ty))) {
+        const rawTx = Math.max(0, Math.min(m.map.width - 1, Math.round(Number(payload.tx))));
+        const rawTy = Math.max(0, Math.min(m.map.height - 1, Math.round(Number(payload.ty))));
+        const ddx = rawTx - player.x;
+        const ddy = rawTy - player.y;
+        const manhattan = Math.abs(ddx) + Math.abs(ddy);
+        if (manhattan > maxThrowDist && manhattan > 0) {
+          bx = Math.max(0, Math.min(m.map.width - 1, Math.round(player.x + (ddx / manhattan) * maxThrowDist)));
+          by = Math.max(0, Math.min(m.map.height - 1, Math.round(player.y + (ddy / manhattan) * maxThrowDist)));
+        } else {
+          bx = rawTx;
+          by = rawTy;
+        }
+        if (m.map.grid[by][bx] === 1) {
+          bx = player.x;
+          by = player.y;
+        }
+      } else {
+        const dir = DIRS[String(payload.dir || '').toUpperCase()]
+          ? String(payload.dir).toUpperCase()
+          : player.facing || 'E';
+        player.facing = dir;
+        const d = DIRS[dir];
+        for (let step = 1; step <= maxThrowDist; step += 1) {
+          const cx = player.x + d.dx * step;
+          const cy = player.y + d.dy * step;
+          if (cx < 0 || cx >= m.map.width || cy < 0 || cy >= m.map.height || m.map.grid[cy][cx] === 1) {
+            break;
+          }
+          bx = cx;
+          by = cy;
+        }
+      }
+    }
+
+    const fuseMs = mode === 'throw' ? 650 : tier === 1 ? 1500 : tier === 2 ? 1300 : 1150;
+    const travelMs = mode === 'throw' ? 240 : 0;
+    const bombObj = {
+      id: `bmb_${crypto.randomBytes(4).toString('hex')}`,
+      ownerId: player.userId,
+      ownerUsername: player.username,
+      mode,
+      tier,
+      fromX: player.x,
+      fromY: player.y,
+      x: bx,
+      y: by,
+      placedAt: now,
+      landedAt: now + travelMs,
+      detonateAt: now + fuseMs,
+    };
+    m.bombs.push(bombObj);
+    io.to(`room:${room.code}`).emit('bomb_placed', bombObj);
+  } else if (powerupId === 'magnet') {
+    const pullRadius = tier === 1 ? 4 : tier === 2 ? 7 : 99;
+    const magnetMs = tier === 1 ? 5000 : tier === 2 ? 7500 : 10000;
+    player.magnetUntil = now + magnetMs;
+    player.magnetRadius = pullRadius;
+    const collectedIds = [];
+
+    for (const item of m.map.items || []) {
+      if (item.collected) continue;
+      if (item.type === 'life' && tier < 2) continue;
+      if (item.type === 'crate' && tier < 3) continue;
+      const d = Math.abs(item.x - player.x) + Math.abs(item.y - player.y);
+      if (d <= pullRadius) {
+        collectMapItem(room, player, item);
+        collectedIds.push(item.id);
+      }
+    }
+    for (const shard of m.map.shards || []) {
+      if (shard.collected) continue;
+      const d = Math.abs(shard.x - player.x) + Math.abs(shard.y - player.y);
+      if (d <= pullRadius) {
+        shard.collected = true;
+        player.shards += 1;
+        const shardPts = Math.round((m.activeModifiers.includes('rich_vein') ? 100 : 75) * m.levelCfg.scoreMult);
+        player.score += shardPts;
+        grantPlayerInventoryCharge(player, 'bullets', 3);
+        collectedIds.push(shard.id);
+        io.to(`room:${room.code}`).emit('shard_collected', {
+          shardId: shard.id,
+          userId: player.userId,
+          username: player.username,
+          points: shardPts,
+          bulletsGained: 3,
+          x: shard.x,
+          y: shard.y,
+        });
+      }
+    }
+
+    io.to(`room:${room.code}`).emit('magnet_pulse', {
+      userId: player.userId,
+      x: player.x,
+      y: player.y,
+      radius: pullRadius,
+      collectedCount: collectedIds.length,
+    });
+  } else if (powerupId === 'freeze') {
+    const moverFreezeMs = 3500 + tier * 1500;
+    const playerFreezeMs = 2000 + tier * 500;
+    const playerRadius = 4 + tier;
+    for (const mv of m.movers || []) {
+      mv.frozenUntil = Math.max(mv.frozenUntil || 0, now + moverFreezeMs);
+    }
+    for (const other of m.players.values()) {
+      if (other.userId === player.userId || other.status !== 'alive') continue;
+      if (other.guardUntil > now) continue;
+      const d = Math.abs(other.x - player.x) + Math.abs(other.y - player.y);
+      if (d <= playerRadius) {
+        other.frozenUntil = Math.max(other.frozenUntil || 0, now + playerFreezeMs);
+        other.tileEnteredAt = now + playerFreezeMs;
+      }
+    }
+    io.to(`room:${room.code}`).emit('freeze_pulse', {
+      byUserId: player.userId,
+      byUsername: player.username,
+      x: player.x,
+      y: player.y,
+      radius: playerRadius,
+      expiresAt: now + moverFreezeMs,
+      tier,
+    });
+  } else if (powerupId === 'swap') {
+    const maxSwapRange = tier === 1 ? 8 : tier === 2 ? 14 : 99;
+    let bestTarget = null;
+    let bestDist = Infinity;
+    for (const other of m.players.values()) {
+      if (other.userId === player.userId || other.status !== 'alive') continue;
+      if (other.invisibleUntil > now || other.guardUntil > now) continue;
+      const d = Math.abs(other.x - player.x) + Math.abs(other.y - player.y);
+      if (d <= maxSwapRange && d < bestDist) {
+        bestDist = d;
+        bestTarget = other;
+      }
+    }
+
+    const fromX = player.x;
+    const fromY = player.y;
+    if (bestTarget) {
+      const toX = bestTarget.x;
+      const toY = bestTarget.y;
+      bestTarget.x = fromX;
+      bestTarget.y = fromY;
+      bestTarget.tileEnteredAt = now + 800;
+      bestTarget.invulnUntil = Math.max(bestTarget.invulnUntil || 0, now + 900);
+      player.x = toX;
+      player.y = toY;
+      player.tileEnteredAt = now + 1000;
+      player.invulnUntil = Math.max(player.invulnUntil || 0, now + 1200);
+      player.actionHistory = [];
+      io.to(`room:${room.code}`).emit('phase_swap', {
+        userId: player.userId,
+        targetUserId: bestTarget.userId,
+        fromX,
+        fromY,
+        toX,
+        toY,
+      });
+      const enterRes = resolveTileEnter(room, player);
+      if (enterRes.eliminated || enterRes.escaped) checkStageCompletion(room);
+    } else {
+      // Solo fallback: phase surge ahead along open floor & reset move memory
+      const d = DIRS[player.facing || 'E'];
+      let destX = player.x;
+      let destY = player.y;
+      for (let s = 1; s <= 3 + tier; s += 1) {
+        const cx = player.x + d.dx * s;
+        const cy = player.y + d.dy * s;
+        if (cx < 0 || cx >= m.map.width || cy < 0 || cy >= m.map.height) break;
+        if (m.map.grid[cy][cx] !== 1 && m.map.grid[cy][cx] !== 5) {
+          destX = cx;
+          destY = cy;
+        }
+      }
+      player.x = destX;
+      player.y = destY;
+      player.tileEnteredAt = now + 1000;
+      player.actionHistory = [];
+      io.to(`room:${room.code}`).emit('phase_swap', {
+        userId: player.userId,
+        targetUserId: null,
+        fromX,
+        fromY,
+        toX: destX,
+        toY: destY,
+      });
+      const enterRes = resolveTileEnter(room, player);
+      if (enterRes.eliminated || enterRes.escaped) checkStageCompletion(room);
+    }
+  } else if (powerupId === 'life') {
+    if (player.status === 'ghost') {
+      reviveGhostPlayer(room, player, player.x, player.y, 'Revival Heart');
+    } else {
+      player.lives = Math.min(5, (player.lives || 1) + 1);
+      player.hp = player.maxHp || 3;
+      player.tileEnteredAt = Math.max(player.tileEnteredAt, now + 900);
+      io.to(`room:${room.code}`).emit('life_gained', {
+        userId: player.userId,
+        username: player.username,
+        lives: player.lives,
+        x: player.x,
+        y: player.y,
+      });
+    }
+  }
+
+  broadcastMatchState(room);
+  return { ok: true, powerupId, meta };
+}
+
+function getBombBlastCells(bomb, width, height) {
+  const cells = [];
+  const range = bomb.tier >= 3 ? 2 : 1;
+  for (let dy = -range; dy <= range; dy += 1) {
+    for (let dx = -range; dx <= range; dx += 1) {
+      if (bomb.tier === 1 && Math.abs(dx) + Math.abs(dy) > 1) continue;
+      if (bomb.tier >= 3 && Math.abs(dx) + Math.abs(dy) > 2 && (Math.abs(dx) === 2 && Math.abs(dy) === 2)) continue;
+      const cx = bomb.x + dx;
+      const cy = bomb.y + dy;
+      if (cx >= 0 && cx < width && cy >= 0 && cy < height) {
+        cells.push({ x: cx, y: cy });
+      }
+    }
+  }
+  return cells;
+}
+
+function stepProjectiles(room, tickNow) {
+  const m = room.match;
+  if (!m || !Array.isArray(m.projectiles) || m.projectiles.length === 0) return false;
+  let dirty = false;
+  const remaining = [];
+
+  for (const pr of m.projectiles) {
+    let alive = true;
+    const steps = 2;
+    const stepSize = 0.45;
+    for (let s = 0; s < steps && alive; s += 1) {
+      pr.x += pr.dx * stepSize;
+      pr.y += pr.dy * stepSize;
+      pr.distLeft -= stepSize;
+      dirty = true;
+
+      const gx = Math.round(pr.x);
+      const gy = Math.round(pr.y);
+      if (
+        pr.distLeft <= 0 ||
+        gx < 0 ||
+        gx >= m.map.width ||
+        gy < 0 ||
+        gy >= m.map.height ||
+        m.map.grid[gy][gx] === 1
+      ) {
+        alive = false;
+        break;
+      }
+
+      // Check Stalker monster hit (2 bullet hits kill a Stalker)
+      for (const mv of m.movers || []) {
+        if (mv.kind === 'stalker' && mv.hp > 0 && mv.x === gx && mv.y === gy) {
+          mv.hp -= 1;
+          alive = false;
+          const shooter = m.players.get(pr.ownerId) || null;
+          if (mv.hp <= 0) {
+            if (shooter) {
+              shooter.score += 100;
+              shooter.eliminations = (shooter.eliminations || 0) + 1;
+              creditPlayerCoins(shooter, 35);
+            }
+            io.to(`room:${room.code}`).emit('mover_destroyed', {
+              moverId: mv.id,
+              kind: mv.kind,
+              x: mv.x,
+              y: mv.y,
+              byUserId: shooter ? shooter.userId : null,
+            });
+          } else {
+            mv.stunUntil = tickNow + 450;
+          }
+          break;
+        }
+      }
+      if (!alive) break;
+
+      // Check enemy operative hit (3 bullet hits kill)
+      for (const target of m.players.values()) {
+        if (target.userId === pr.ownerId || target.status !== 'alive') continue;
+        if (target.x === gx && target.y === gy) {
+          alive = false;
+          const shooter = m.players.get(pr.ownerId) || null;
+          const res = damageOrEliminatePlayer(room, target, {
+            dmg: pr.dmg || 1,
+            source: 'bullet',
+            reasonText: `Eliminated by ${pr.ownerUsername}'s Pulse Blaster!`,
+            eventName: 'bullet_kill',
+            attacker: shooter,
+            extraPayload: { kind: 'bullet' },
+          });
+          if (res.eliminated) {
+            checkStageCompletion(room);
+          }
+          break;
+        }
+      }
+    }
+    if (alive) remaining.push(pr);
+  }
+
+  m.movers = (m.movers || []).filter((mv) => mv.hp > 0);
+  m.projectiles = remaining;
+  return dirty;
+}
+
+function stepBombs(room, tickNow) {
+  const m = room.match;
+  if (!m || !Array.isArray(m.bombs) || m.bombs.length === 0) return false;
+  const remaining = [];
+  const detonated = [];
+  for (const b of m.bombs) {
+    if (tickNow >= b.detonateAt) detonated.push(b);
+    else remaining.push(b);
+  }
+  if (detonated.length === 0) return false;
+  m.bombs = remaining;
+
+  for (const b of detonated) {
+    const cells = getBombBlastCells(b, m.map.width, m.map.height);
+    const cellSet = new Set(cells.map((c) => `${c.x},${c.y}`));
+    const owner = m.players.get(b.ownerId) || null;
+    io.to(`room:${room.code}`).emit('bomb_exploded', {
+      id: b.id,
+      ownerId: b.ownerId,
+      x: b.x,
+      y: b.y,
+      tier: b.tier,
+      cells,
+    });
+
+    // Destroy Stalkers and stun saws in blast radius
+    for (const mv of m.movers || []) {
+      if (cellSet.has(`${mv.x},${mv.y}`)) {
+        if (mv.kind === 'stalker') {
+          mv.hp = 0;
+          if (owner) {
+            owner.score += 100;
+            creditPlayerCoins(owner, 35);
+          }
+          io.to(`room:${room.code}`).emit('mover_destroyed', {
+            moverId: mv.id,
+            kind: mv.kind,
+            x: mv.x,
+            y: mv.y,
+            byUserId: owner ? owner.userId : null,
+          });
+        } else {
+          mv.stunUntil = tickNow + 1800;
+        }
+      }
+    }
+
+    // Damage any unguarded player in blast radius (instant lethal hit!)
+    for (const p of m.players.values()) {
+      if (p.status !== 'alive') continue;
+      if (cellSet.has(`${p.x},${p.y}`)) {
+        damageOrEliminatePlayer(room, p, {
+          dmg: 99,
+          source: 'bomb',
+          reasonText: `Blasted by ${b.ownerUsername}'s Seismic Bomb!`,
+          eventName: 'bomb_hit',
+          attacker: owner && owner.userId !== p.userId ? owner : null,
+          extraPayload: { kind: 'bomb', bombId: b.id },
+        });
+      }
+    }
+  }
+
+  m.movers = (m.movers || []).filter((mv) => mv.hp > 0);
+  checkStageCompletion(room);
+  return true;
+}
+
+function stepMovers(room, tickNow) {
+  const m = room.match;
+  if (!m || !Array.isArray(m.movers) || m.movers.length === 0) return false;
+  if (tickNow < m.hazardGraceUntil) return false;
+
+  const { width, height, grid } = m.map;
+  let dirty = false;
+
+  for (const mv of m.movers) {
+    if (mv.hp <= 0 || mv.frozenUntil > tickNow || mv.stunUntil > tickNow) continue;
+    if (tickNow - mv.lastStepAt < mv.stepMs) continue;
+    mv.lastStepAt = tickNow;
+    dirty = true;
+
+    if (mv.kind === 'stalker') {
+      const targets = Array.from(m.players.values()).filter(
+        (p) => p.status === 'alive' && p.invisibleUntil <= tickNow
+      );
+      if (targets.length > 0) {
+        const target = targets.reduce((best, cur) =>
+          Math.abs(cur.x - mv.x) + Math.abs(cur.y - mv.y) <
+          Math.abs(best.x - mv.x) + Math.abs(best.y - mv.y)
+            ? cur
+            : best
+        );
+        const options = [];
+        for (const d of Object.values(DIRS)) {
+          const nx = mv.x + d.dx;
+          const ny = mv.y + d.dy;
+          if (nx < 0 || nx >= width || ny < 0 || ny >= height) continue;
+          const tile = grid[ny][nx];
+          if (tile === 1 || tile === 2 || tile === 5) continue;
+          const dist = Math.abs(target.x - nx) + Math.abs(target.y - ny);
+          options.push({ nx, ny, dx: d.dx, dy: d.dy, dist: dist + Math.random() * 0.4 });
+        }
+        if (options.length > 0) {
+          options.sort((a, b) => a.dist - b.dist);
+          mv.x = options[0].nx;
+          mv.y = options[0].ny;
+          mv.vx = options[0].dx;
+          mv.vy = options[0].dy;
+        }
+      }
+    } else {
+      let nx = mv.x + mv.vx;
+      let ny = mv.y + mv.vy;
+      const blocked =
+        nx < 0 ||
+        nx >= width ||
+        ny < 0 ||
+        ny >= height ||
+        grid[ny][nx] === 1 ||
+        grid[ny][nx] === 2 ||
+        grid[ny][nx] === 5;
+      if (blocked) {
+        mv.vx = -mv.vx;
+        mv.vy = -mv.vy;
+        nx = mv.x + mv.vx;
+        ny = mv.y + mv.vy;
+        if (
+          nx >= 0 &&
+          nx < width &&
+          ny >= 0 &&
+          ny < height &&
+          grid[ny][nx] !== 1 &&
+          grid[ny][nx] !== 2 &&
+          grid[ny][nx] !== 5
+        ) {
+          mv.x = nx;
+          mv.y = ny;
+        }
+      } else {
+        mv.x = nx;
+        mv.y = ny;
+      }
+    }
+
+    for (const p of m.players.values()) {
+      if (p.status === 'alive' && p.x === mv.x && p.y === mv.y) {
+        damageOrEliminatePlayer(room, p, {
+          dmg: 99,
+          source: mv.kind,
+          reasonText:
+            mv.kind === 'saw'
+              ? 'Shredded by Rolling Sawblade!'
+              : mv.kind === 'stalker'
+              ? 'Devoured by Subterranean Stalker!'
+              : 'Incinerated by Magma Sweeper!',
+          eventName: 'mover_hit',
+          extraPayload: { kind: mv.kind, moverId: mv.id },
+        });
+      }
+    }
+  }
+
+  checkStageCompletion(room);
+  return dirty;
 }
 
 function stepAiBots(room) {
   const m = room.match;
   if (!m || m.ended || m.transitioning) return;
-  const { map, memoryDepth, levelCfg, activeModifiers, hazards } = m;
+  const { map, memoryDepth, levelCfg, activeModifiers, hazards, movers } = m;
+  const now = Date.now();
   const dangerCells = new Set(
-    hazards.filter((h) => h.impactAt - Date.now() < 850).map((h) => `${h.x},${h.y}`)
+    hazards.filter((h) => h.impactAt - now < 850).map((h) => `${h.x},${h.y}`)
   );
+  if (now >= m.hazardGraceUntil && Array.isArray(movers)) {
+    for (const mv of movers) {
+      if (mv.hp > 0 && mv.frozenUntil <= now && mv.stunUntil <= now) {
+        dangerCells.add(`${mv.x},${mv.y}`);
+      }
+    }
+  }
 
   for (const bot of m.players.values()) {
     if (!bot.isBot || bot.status !== 'alive') continue;
+    if (bot.frozenUntil > now) continue;
 
-    // Pick target: nearest unactivated key, else unlocked active portal
     let target = null;
     const pendingKeys = map.keys.filter((k) => !k.activated);
     if (pendingKeys.length > 0) {
@@ -1389,8 +2779,10 @@ function startLevelStage(room, levelNumber, isFirstStage = true) {
     requireKeys: room.requireKeys,
   });
   const map = generateCavernMap(levelCfg, active);
+  const movers = spawnMoversForLevel(map, levelCfg);
   const now = Date.now();
   const spawnGraceMs = levelCfg.maxDwellMs < 1200 ? 150 : 1400;
+  const baseLives = Math.max(1, Math.min(5, Number(room.startingLives) || 2));
 
   const existingPlayers = !isFirstStage && room.match ? room.match.players : null;
   const players = new Map();
@@ -1400,6 +2792,7 @@ function startLevelStage(room, levelNumber, isFirstStage = true) {
     const sp = map.spawns[idx % map.spawns.length];
     idx += 1;
     const prev = existingPlayers ? existingPlayers.get(member.userId) : null;
+    const freshUser = !member.isBot ? db.getUserById(member.userId) : null;
 
     players.set(member.userId, {
       userId: member.userId,
@@ -1415,10 +2808,25 @@ function startLevelStage(room, levelNumber, isFirstStage = true) {
       maxStreak: prev ? prev.maxStreak : 0,
       shards: prev ? prev.shards : 0,
       shields: prev ? prev.shields : 0,
+      hp: 3,
+      maxHp: 3,
+      lives: prev && prev.lives > 0 ? prev.lives : baseLives,
+      coinsCollected: prev ? prev.coinsCollected : 0,
+      eliminations: prev ? prev.eliminations || 0 : 0,
+      walletCoins: freshUser ? freshUser.coins : 0,
+      inventory: freshUser ? freshUser.inventory : db.getDefaultInventory(),
+      guardUntil: 0,
+      invisibleUntil: 0,
+      flashUntil: 0,
+      frozenUntil: 0,
+      invulnUntil: 0,
+      magnetUntil: 0,
+      magnetRadius: 4,
       firstFinishes: prev ? prev.firstFinishes : 0,
       actionHistory: [],
       tileEnteredAt: now + spawnGraceMs,
       lastMoveAt: 0,
+      lastFlashAt: 0,
       lastDecoyAt: 0,
       lastPingAt: 0,
       lastSkyDropAt: 0,
@@ -1433,6 +2841,7 @@ function startLevelStage(room, levelNumber, isFirstStage = true) {
   room.match = {
     level: levelCfg.level,
     levelCfg,
+    startingLives: baseLives,
     matchStartedAt: prevStartedAt,
     stageStartedAt: now,
     stageDeadlineAt: now + levelCfg.durationSec * 1000,
@@ -1450,6 +2859,9 @@ function startLevelStage(room, levelNumber, isFirstStage = true) {
     map,
     players,
     hazards: [],
+    movers,
+    bombs: [],
+    projectiles: [],
     escapeCount: 0,
     ended: false,
     transitioning: false,
@@ -1469,7 +2881,37 @@ function startLevelStage(room, levelNumber, isFirstStage = true) {
       return;
     }
 
-    // 2. Resolve maturing Sky & Ground Hazards
+    // 2a. Advance Projectiles (3-hit Pulse Blaster bolts)
+    if (stepProjectiles(room, tickNow)) {
+      stateDirty = true;
+      if (!room.match || room.match.ended || room.match.transitioning) return;
+    }
+
+    // 2b. Detonate Maturing Bombs
+    if (stepBombs(room, tickNow)) {
+      stateDirty = true;
+      if (!room.match || room.match.ended || room.match.transitioning) return;
+    }
+
+    // 2c. Advance Moving Lethal Entities (Saws, Stalkers, Sweepers)
+    if (stepMovers(room, tickNow)) {
+      stateDirty = true;
+      if (!room.match || room.match.ended || room.match.transitioning) return;
+    }
+
+    // 2d. Active Magnet aura pull
+    for (const p of m.players.values()) {
+      if (p.status !== 'alive' || p.magnetUntil <= tickNow) continue;
+      for (const item of m.map.items || []) {
+        if (item.collected || item.type === 'life' || item.type === 'crate') continue;
+        if (Math.abs(item.x - p.x) + Math.abs(item.y - p.y) <= (p.magnetRadius || 4)) {
+          collectMapItem(room, p, item);
+          stateDirty = true;
+        }
+      }
+    }
+
+    // 2e. Resolve maturing Sky & Ground Hazards
     const matured = [];
     const remainingHazards = [];
     for (const h of m.hazards) {
@@ -1488,13 +2930,13 @@ function startLevelStage(room, levelNumber, isFirstStage = true) {
         });
         for (const p of m.players.values()) {
           if (p.status === 'alive' && p.x === h.x && p.y === h.y) {
-            eliminateOrShieldPlayer(
-              room,
-              p,
-              h.type === 'sky' ? 'Crushed by sky boulder!' : 'Impaled by ground spikes!',
-              'hazard_hit',
-              { kind: h.type }
-            );
+            damageOrEliminatePlayer(room, p, {
+              dmg: 99,
+              source: h.type,
+              reasonText: h.type === 'sky' ? 'Crushed by sky boulder!' : 'Impaled by ground spikes!',
+              eventName: 'hazard_hit',
+              extraPayload: { kind: h.type },
+            });
           }
         }
       }
@@ -1526,16 +2968,17 @@ function startLevelStage(room, levelNumber, isFirstStage = true) {
     // 4. Stay-Still Sinkhole Swallow Check
     for (const p of m.players.values()) {
       if (p.status !== 'alive') continue;
+      if (p.frozenUntil > tickNow || p.guardUntil > tickNow) continue;
       if (tickNow - p.tileEnteredAt >= m.levelCfg.maxDwellMs) {
-        const died = eliminateOrShieldPlayer(
-          room,
-          p,
-          'Swallowed for standing still!',
-          'player_swallowed',
-          { kind: 'sinkhole' }
-        );
+        const res = damageOrEliminatePlayer(room, p, {
+          dmg: 99,
+          source: 'sinkhole',
+          reasonText: 'Swallowed for standing still!',
+          eventName: 'player_swallowed',
+          extraPayload: { kind: 'sinkhole' },
+        });
         stateDirty = true;
-        if (died) {
+        if (res.eliminated) {
           checkStageCompletion(room);
           if (!room.match || room.match.ended || room.match.transitioning) return;
         }
@@ -1569,15 +3012,12 @@ function startLevelStage(room, levelNumber, isFirstStage = true) {
       m.lastTimerSecSent = remSec;
       io.to(`room:${room.code}`).emit('match_timer', { remainingSec: remSec });
     }
-  }, 200);
+  }, 100);
 
   syncMemberPresenceStatus(room);
   broadcastRoomsList();
   broadcastRoomState(room);
-  io.to(`room:${room.code}`).emit(
-    isFirstStage ? 'match_started' : 'level_started',
-    serializeMatchState(room)
-  );
+  emitToRoomMembersViewerScoped(room, isFirstStage ? 'match_started' : 'level_started');
 }
 
 function checkStageCompletionOnTimeout(room) {
@@ -1690,6 +3130,8 @@ io.on('connection', (socket) => {
 
   socket.emit('presence_snapshot', getPresencePayload());
   socket.emit('rooms_list', getPublicRoomsList());
+  socket.emit('shop_catalog', { catalog: db.POWERUP_CATALOG });
+  socket.emit('user_wallet_sync', { user });
   socket.emit('chat_history', { scope: 'lounge', messages: loungeChatHistory.slice(-40) });
   socket.emit('leaderboard_snapshot', {
     leaderboard: db.getOfficeLeaderboard(30),
@@ -1722,6 +3164,10 @@ io.on('connection', (socket) => {
     const roomName = (rawName || `${freshUser.username}'s Expedition`).slice(0, 32);
     const memoryDepth = Number(payload.memoryDepth) === 2 ? 2 : 1;
     const startLevel = Math.max(1, Math.min(MAX_LEVEL, Number(payload.startLevel) || 1));
+    const startingLives =
+      payload.startingLives != null
+        ? Math.max(1, Math.min(5, Number(payload.startingLives) || 2))
+        : 2;
     const isPrivate = Boolean(payload.isPrivate);
     const code = generateRoomCode();
 
@@ -1731,6 +3177,7 @@ io.on('connection', (socket) => {
       isPrivate,
       memoryDepth,
       startLevel,
+      startingLives,
       customMaxDwellMs: payload.maxDwellMs ? Number(payload.maxDwellMs) : null,
       requireKeys: payload.requireKeys === false ? false : true,
       transitionDelayMs: payload.transitionDelayMs ? Number(payload.transitionDelayMs) : 2000,
@@ -1822,10 +3269,25 @@ io.on('connection', (socket) => {
         maxStreak: 0,
         shards: 0,
         shields: 0,
+        hp: 0,
+        maxHp: 3,
+        lives: 0,
+        coinsCollected: 0,
+        eliminations: 0,
+        walletCoins: freshUser.coins,
+        inventory: freshUser.inventory,
+        guardUntil: 0,
+        invisibleUntil: 0,
+        flashUntil: 0,
+        frozenUntil: 0,
+        invulnUntil: 0,
+        magnetUntil: 0,
+        magnetRadius: 4,
         firstFinishes: 0,
         actionHistory: [],
         tileEnteredAt: Date.now(),
         lastMoveAt: 0,
+        lastFlashAt: 0,
         lastDecoyAt: 0,
         lastPingAt: 0,
         lastSkyDropAt: 0,
@@ -1843,7 +3305,7 @@ io.on('connection', (socket) => {
     }
 
     const roomState = serializeRoomState(room);
-    const matchState = room.state === 'match' ? serializeMatchState(room) : null;
+    const matchState = room.state === 'match' ? serializeMatchState(room, freshUser.id) : null;
     broadcastRoomsList();
     broadcastPresence();
     broadcastRoomState(room);
@@ -1868,6 +3330,9 @@ io.on('connection', (socket) => {
     }
     if (payload.startLevel !== undefined) {
       room.startLevel = Math.max(1, Math.min(MAX_LEVEL, Number(payload.startLevel) || 1));
+    }
+    if (payload.startingLives !== undefined) {
+      room.startingLives = Math.max(1, Math.min(5, Number(payload.startingLives) || 2));
     }
     if (payload.isPrivate !== undefined) {
       room.isPrivate = Boolean(payload.isPrivate);
@@ -2104,6 +3569,103 @@ io.on('connection', (socket) => {
       });
     }
     respond(res);
+  });
+
+  socket.on('shop_buy', (payload = {}, ack) => {
+    const respond = typeof ack === 'function' ? ack : () => {};
+    try {
+      const result = handleShopPurchase(user.id, payload);
+      respond({
+        ok: true,
+        user: result.user,
+        purchase: result.purchase,
+        revived: result.revived,
+      });
+    } catch (err) {
+      respond({ ok: false, error: err.message || 'Purchase failed.' });
+    }
+  });
+
+  socket.on('use_powerup', (payload = {}, ack) => {
+    const respond = typeof ack === 'function' ? ack : () => {};
+    const room = rooms.get(socket.data.roomCode);
+    if (!room || room.state !== 'match' || !room.match || room.match.ended || room.match.transitioning) {
+      respond({ ok: false, error: 'No active match.' });
+      return;
+    }
+    const player = room.match.players.get(user.id);
+    if (!player) {
+      respond({ ok: false, error: 'Not in current match.' });
+      return;
+    }
+    try {
+      const res = executeUsePowerup(room, player, payload);
+      respond(res);
+    } catch (err) {
+      respond({ ok: false, error: err.message || 'Power-up activation failed.' });
+    }
+  });
+
+  socket.on('flash_dash_to', (payload = {}, ack) => {
+    const respond = typeof ack === 'function' ? ack : () => {};
+    const room = rooms.get(socket.data.roomCode);
+    if (!room || room.state !== 'match' || !room.match || room.match.ended || room.match.transitioning) {
+      respond({ ok: false, error: 'No active match.' });
+      return;
+    }
+    const player = room.match.players.get(user.id);
+    if (!player || player.status !== 'alive') {
+      respond({ ok: false, error: 'Only living operatives can Flash Dash.' });
+      return;
+    }
+    const res = executeFlashDashTo(room, player, payload.x, payload.y, false);
+    if (res.portalLockedHint) {
+      socket.emit('portal_locked_hint', {
+        message: 'Activate all Relay Key Switches to unseal Exit Portals!',
+      });
+    }
+    respond(res);
+  });
+
+  socket.on('ghost_claim_life', (payload = {}, ack) => {
+    const respond = typeof ack === 'function' ? ack : () => {};
+    const room = rooms.get(socket.data.roomCode);
+    if (!room || room.state !== 'match' || !room.match || room.match.ended || room.match.transitioning) {
+      respond({ ok: false, error: 'Match not active.' });
+      return;
+    }
+    const player = room.match.players.get(user.id);
+    if (!player || player.status !== 'ghost') {
+      respond({ ok: false, error: 'Only eliminated ghosts can claim a map Life Heart.' });
+      return;
+    }
+    const items = room.match.map.items || [];
+    const target = items.find((it) => {
+      if (it.collected || it.type !== 'life') return false;
+      if (payload.itemId && it.id === payload.itemId) return true;
+      if (payload.x != null && payload.y != null) {
+        return it.x === Number(payload.x) && it.y === Number(payload.y);
+      }
+      return false;
+    });
+    if (!target) {
+      respond({ ok: false, error: 'No unclaimed Life Heart on that tile.' });
+      return;
+    }
+    target.collected = true;
+    const revived = reviveGhostPlayer(room, player, target.x, target.y, 'Collected Map Life Heart!');
+    io.to(`room:${room.code}`).emit('item_collected', {
+      itemId: target.id,
+      type: 'life',
+      x: target.x,
+      y: target.y,
+      userId: player.userId,
+      username: player.username,
+      value: 1,
+      rewardSummary: 'Ghost Revived!',
+    });
+    broadcastMatchState(room);
+    respond({ ok: revived, itemId: target.id, x: target.x, y: target.y });
   });
 
   socket.on('spectator_decoy', (payload = {}, ack) => {
@@ -2343,4 +3905,5 @@ module.exports = {
   generateCavernMap,
   isMapSolvable,
   getLevelConfig,
+  _rooms: rooms,
 };

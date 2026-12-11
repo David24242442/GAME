@@ -235,15 +235,26 @@ export function drawAvatarToken(ctx, x, y, radius, avatarId, opts = {}) {
   const isSelf = Boolean(opts.isSelf);
   const isLeader = Boolean(opts.isLeader);
   const hasShield = Boolean(opts.hasShield);
+  const isGuarded = Boolean(opts.isGuarded);
+  const isInvisible = Boolean(opts.isInvisible);
+  const isFlashing = Boolean(opts.isFlashing);
+  const isFrozen = Boolean(opts.isFrozen);
+  const isInvuln = Boolean(opts.isInvuln);
+  const hasVitals = status === 'alive' && (typeof opts.hp === 'number' || typeof opts.lives === 'number');
+  const maxHp = Math.max(1, Number(opts.maxHp) || 3);
+  const hp = Math.max(0, Math.min(maxHp, opts.hp != null ? Number(opts.hp) : maxHp));
+  const lives = Math.max(0, opts.lives != null ? Number(opts.lives) : 1);
   const dwellRatio = Math.max(0, Math.min(1, Number(opts.dwellRatio) || 0));
   const walkPhase = Number(opts.walkPhase) || 0;
   const isMoving = Boolean(opts.isMoving);
   const label = opts.username || '';
   const emote = opts.emote || '';
+  const now = performance.now();
 
   // Scale unit calibrated so a full humanoid figure fits cleanly inside a tile
   const s = Math.max(0.75, radius / 12.5);
   const sinkOffset = status === 'alive' && dwellRatio > 0.55 ? (dwellRatio - 0.55) * 9 * s : 0;
+  const py = y + sinkOffset;
 
   ctx.save();
 
@@ -294,7 +305,7 @@ export function drawAvatarToken(ctx, x, y, radius, avatarId, opts = {}) {
     ctx.restore();
   }
 
-  // 2. Escaped & Self floor indicators
+  // 2. Escaped & Self floor indicators + Revive Pulse + Freeze Aura
   if (status === 'escaped') {
     ctx.beginPath();
     ctx.ellipse(x, y + 9 * s, 11 * s, 4.8 * s, 0, 0, Math.PI * 2);
@@ -304,13 +315,44 @@ export function drawAvatarToken(ctx, x, y, radius, avatarId, opts = {}) {
   } else if (isSelf && status === 'alive') {
     ctx.beginPath();
     ctx.ellipse(x, y + 9.5 * s, 9.5 * s, 4 * s, 0, 0, Math.PI * 2);
-    ctx.strokeStyle = 'rgba(255, 255, 255, 0.62)';
+    ctx.strokeStyle = isInvisible ? 'rgba(56, 189, 248, 0.5)' : 'rgba(255, 255, 255, 0.62)';
     ctx.lineWidth = 1.4;
     ctx.stroke();
   }
 
-  // 3. Directional headlamp beam cone
-  if (status === 'alive') {
+  if (status === 'alive' && isInvuln) {
+    const pulse = 0.5 + 0.5 * Math.sin(now * 0.016);
+    ctx.save();
+    ctx.strokeStyle = `rgba(52, 211, 153, ${0.4 + pulse * 0.45})`;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(x, py - 2 * s, (12.8 + pulse * 2.4) * s, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // Flash Dash speed streaks behind character
+  if (status === 'alive' && isFlashing) {
+    const vecMap = { E: [-1, 0], W: [1, 0], N: [0, 1], S: [0, -1] };
+    const [bx, by] = vecMap[facing] || [-1, 0];
+    ctx.save();
+    for (let i = -1; i <= 1; i += 1) {
+      const offX = by !== 0 ? i * 4.5 * s : 0;
+      const offY = bx !== 0 ? i * 4.5 * s : 0;
+      const len = (10 + ((now * 0.06 + i * 3) % 7)) * s;
+      ctx.strokeStyle = i === 0 ? 'rgba(34, 211, 238, 0.85)' : 'rgba(251, 191, 36, 0.72)';
+      ctx.lineWidth = 2;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(x + offX, py - 2 * s + offY);
+      ctx.lineTo(x + offX + bx * len, py - 2 * s + offY + by * len);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  // 3. Directional headlamp beam cone (suppressed while cloaked)
+  if (status === 'alive' && !isInvisible) {
     const angleMap = { E: 0, S: Math.PI / 2, W: Math.PI, N: -Math.PI / 2 };
     const ang = angleMap[facing] ?? 0;
     ctx.save();
@@ -328,17 +370,22 @@ export function drawAvatarToken(ctx, x, y, radius, avatarId, opts = {}) {
     ctx.restore();
   }
 
+  let bodyAlpha = 1;
   if (status === 'ghost') {
-    ctx.globalAlpha = 0.56;
+    bodyAlpha = 0.56;
+  } else if (status === 'alive' && isInvisible) {
+    bodyAlpha = 0.32;
+  } else if (status === 'alive' && isInvuln) {
+    bodyAlpha = 0.65 + 0.32 * Math.abs(Math.sin(now * 0.018));
   }
+  ctx.globalAlpha = bodyAlpha;
 
-  const py = y + sinkOffset;
   const stride = isMoving && status === 'alive' ? Math.sin(walkPhase) * 3.1 * s : 0;
   const dirX = facing === 'E' ? 1 : facing === 'W' ? -1 : 0;
 
   // 4. Articulated Humanoid Legs & Boots (or spectral tail for Ghosts)
   if (status === 'ghost') {
-    const wave = Math.sin(performance.now() * 0.008 + x) * 2.2 * s;
+    const wave = Math.sin(now * 0.008 + x) * 2.2 * s;
     ctx.fillStyle = '#334155';
     ctx.strokeStyle = '#94a3b8';
     ctx.lineWidth = 1.4;
@@ -365,7 +412,7 @@ export function drawAvatarToken(ctx, x, y, radius, avatarId, opts = {}) {
     ctx.stroke();
 
     // Boots
-    ctx.fillStyle = '#0f172a';
+    ctx.fillStyle = isFlashing ? '#22d3ee' : '#0f172a';
     ctx.beginPath();
     ctx.ellipse(x - 3 * s + stride * 0.45, py + 9.4 * s, 2.3 * s, 1.3 * s, 0, 0, Math.PI * 2);
     ctx.ellipse(x + 3 * s - stride * 0.45, py + 9.4 * s, 2.3 * s, 1.3 * s, 0, 0, Math.PI * 2);
@@ -495,23 +542,136 @@ export function drawAvatarToken(ctx, x, y, radius, avatarId, opts = {}) {
     ctx.fillRect(x - 1.6 * s, headY - 1.4 * s, 3.2 * s, 1.3 * s);
   }
 
-  // 8. Aegis Shield Barrier Ring
-  if (hasShield && status === 'alive') {
+  // Cloak shimmer outline for self when invisible
+  if (status === 'alive' && isInvisible) {
+    ctx.save();
+    ctx.globalAlpha = 0.55 + 0.25 * Math.sin(now * 0.01);
+    ctx.strokeStyle = '#67e8f9';
+    ctx.lineWidth = 1.4;
+    ctx.setLineDash([2.5, 2.5]);
+    ctx.lineDashOffset = -(now * 0.025);
+    ctx.beginPath();
+    ctx.ellipse(x, py - 2 * s, 9.2 * s, 12.2 * s, 0, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // Cryo Freeze frost crystal ring
+  if (status === 'alive' && isFrozen) {
+    ctx.save();
+    ctx.globalAlpha = 0.88;
+    ctx.strokeStyle = '#7dd3fc';
+    ctx.fillStyle = 'rgba(56, 189, 248, 0.16)';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(x, py - 1 * s, 11.4 * s, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    for (let i = 0; i < 6; i += 1) {
+      const ang = (Math.PI / 3) * i + now * 0.0012;
+      const fx = x + Math.cos(ang) * 11.4 * s;
+      const fy = py - 1 * s + Math.sin(ang) * 11.4 * s;
+      ctx.beginPath();
+      ctx.arc(fx, fy, 1.6 * s, 0, Math.PI * 2);
+      ctx.fillStyle = '#e0f2fe';
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  // 8a. Aegis Shield Barrier Ring (legacy single-hit shield)
+  if (hasShield && status === 'alive' && !isGuarded) {
     ctx.save();
     ctx.globalAlpha = 0.85;
     ctx.strokeStyle = '#38bdf8';
     ctx.lineWidth = 1.8;
     ctx.setLineDash([4, 3]);
-    ctx.lineDashOffset = -(performance.now() * 0.03);
+    ctx.lineDashOffset = -(now * 0.03);
     ctx.beginPath();
     ctx.arc(x, py - 2 * s, 12.2 * s, 0, Math.PI * 2);
     ctx.stroke();
     ctx.restore();
   }
 
+  // 8b. Aegis Guard Power-Up: rotating golden-cyan full immunity dome
+  if (isGuarded && status === 'alive') {
+    ctx.save();
+    ctx.globalAlpha = 0.92;
+    const domeR = 13.6 * s;
+    const domeY = py - 2.2 * s;
+    const domeGrad = ctx.createRadialGradient(x, domeY, 2 * s, x, domeY, domeR);
+    domeGrad.addColorStop(0, 'rgba(34, 211, 238, 0.04)');
+    domeGrad.addColorStop(0.7, 'rgba(251, 191, 36, 0.14)');
+    domeGrad.addColorStop(1, 'rgba(34, 211, 238, 0.28)');
+    ctx.fillStyle = domeGrad;
+    ctx.beginPath();
+    ctx.arc(x, domeY, domeR, 0, Math.PI * 2);
+    ctx.fill();
+
+    const rot = now * 0.0045;
+    ctx.strokeStyle = '#fbbf24';
+    ctx.lineWidth = 2.1;
+    for (let i = 0; i < 3; i += 1) {
+      const a0 = rot + (i * Math.PI * 2) / 3;
+      ctx.beginPath();
+      ctx.arc(x, domeY, domeR, a0, a0 + 1.25);
+      ctx.stroke();
+    }
+    ctx.strokeStyle = '#22d3ee';
+    ctx.lineWidth = 1.7;
+    for (let i = 0; i < 3; i += 1) {
+      const a0 = -rot * 1.3 + (i * Math.PI * 2) / 3;
+      ctx.beginPath();
+      ctx.arc(x, domeY, domeR - 2.2 * s, a0, a0 + 1.05);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  // 8c. Micro 3-segment HP bar & Lives pips above helmet
+  if (hasVitals) {
+    ctx.save();
+    ctx.globalAlpha = isInvisible ? 0.68 : 0.96;
+    const barW = 19 * s;
+    const barH = 3.2 * s;
+    const barX = x - barW / 2;
+    const barY = headY - 9.6 * s;
+    const gap = 1.3 * s;
+    const segW = (barW - gap * (maxHp - 1)) / maxHp;
+
+    ctx.fillStyle = 'rgba(11, 14, 18, 0.85)';
+    ctx.beginPath();
+    ctx.roundRect(barX - 1.5, barY - 1.5, barW + 3, barH + 3, 2);
+    ctx.fill();
+
+    const hpColor = hp >= maxHp ? '#10b981' : hp >= 2 ? '#f59e0b' : '#ef4444';
+    for (let i = 0; i < maxHp; i += 1) {
+      ctx.fillStyle = i < hp ? hpColor : '#1f2937';
+      ctx.fillRect(barX + i * (segW + gap), barY, segW, barH);
+    }
+
+    // Lives pips right above HP bar
+    if (lives > 0) {
+      const shownLives = Math.min(lives, 5);
+      const pipGap = 4.6 * s;
+      const startX = x - ((shownLives - 1) * pipGap) / 2;
+      const pipY = barY - 3.6 * s;
+      for (let i = 0; i < shownLives; i += 1) {
+        ctx.fillStyle = '#fb7185';
+        ctx.strokeStyle = '#881337';
+        ctx.lineWidth = 0.8;
+        ctx.beginPath();
+        ctx.arc(startX + i * pipGap, pipY, 1.8 * s, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+      }
+    }
+    ctx.restore();
+  }
+
   // 9. Leader Crown icon above helmet
   if (isLeader) {
-    const cy = headY - 8.5 * s;
+    const cy = headY - (hasVitals ? 18.5 : 8.5) * s;
     ctx.globalAlpha = 1;
     ctx.fillStyle = '#fbbf24';
     ctx.strokeStyle = '#78350f';
@@ -531,7 +691,7 @@ export function drawAvatarToken(ctx, x, y, radius, avatarId, opts = {}) {
 
   // 10. Floating reaction emote bubble
   if (emote) {
-    const by = headY - (isLeader ? 18 : 11) * s;
+    const by = headY - ((isLeader ? 18 : 11) + (hasVitals ? 8 : 0)) * s;
     ctx.globalAlpha = 0.96;
     ctx.font = '600 12px system-ui, sans-serif';
     const textW = Math.max(22, ctx.measureText(emote).width + 12);

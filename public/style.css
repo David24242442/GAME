@@ -683,8 +683,8 @@ input[type='password']:focus {
 
 .match-hud {
   display: grid;
-  grid-template-columns: repeat(6, auto) 1fr;
-  gap: 10px;
+  grid-template-columns: repeat(8, auto) minmax(110px, 1fr);
+  gap: 8px 10px;
   padding: 8px 12px;
   border-radius: var(--radius-sm);
   background: var(--bg-slate);
@@ -1512,4 +1512,322 @@ body.is-game-fullscreen #game-canvas,
   width: 100%;
   height: 100%;
 }
+
+body.is-game-fullscreen .powerup-hotbar,
+#room-arena-view:fullscreen .powerup-hotbar {
+  flex-shrink: 0;
+}
+
+@media (max-width: 1340px) {
+  .match-hud {
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+  }
+  .hud-item {
+    border-right: none;
+    padding-right: 0;
+  }
+}
+
+/* Wallet Coins & Armory Amber Accent */
+.btn-amber {
+  background: rgba(245, 158, 11, 0.18);
+  border: 1px solid rgba(245, 158, 11, 0.52);
+  color: #fef3c7;
+  font-weight: 700;
+}
+
+.btn-amber:hover:not(:disabled) {
+  background: rgba(245, 158, 11, 0.3);
+  border-color: var(--amber-hover);
+  color: #fffbeb;
+}
+
+.coin-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: rgba(245, 158, 11, 0.15);
+  border: 1px solid rgba(245, 158, 11, 0.45);
+  color: #fde68a;
+  font-size: 0.78rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.coin-hud {
+  color: #fbbf24;
+}
+
+/* Armory Power-Up Shop Modal */
+#shop-modal {
+  z-index: 55;
+}
+
+.shop-modal-card {
+  width: min(940px, 95vw);
+  max-width: 940px;
+  max-height: 88vh;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.shop-modal-head {
+  align-items: flex-start;
+  gap: 12px;
+}
+
+.shop-modal-head h2 {
+  margin: 0;
+  font-size: 1.15rem;
+}
+
+.shop-subtitle {
+  margin: 3px 0 0;
+  font-size: 0.78rem;
+  color: var(--text-secondary);
+}
+
+.shop-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.shop-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(265px, 1fr));
+  gap: 10px;
+}
+
+.shop-card {
+  background: var(--bg-slate);
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-md);
+  padding: 11px 12px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 9px;
+}
+
+.shop-card:hover {
+  border-color: var(--border-strong);
+}
+
+.shop-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.shop-card-title-group {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.shop-card-icon {
+  font-size: 1.15rem;
+  line-height: 1;
+}
+
+.shop-card-name {
+  font-weight: 700;
+  font-size: 0.88rem;
+  color: var(--text-primary);
+}
+
+.shop-hotkey-pill {
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--bg-basalt);
+  border: 1px solid var(--border-strong);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 0.68rem;
+}
+
+.shop-charges-badge {
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--teal-soft);
+  border: 1px solid rgba(20, 184, 166, 0.35);
+  color: #99f6e4;
+  font-size: 0.7rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.shop-tier-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 0.72rem;
+  color: var(--text-secondary);
+}
+
+.shop-tier-pips {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.tier-pip {
+  width: 14px;
+  height: 5px;
+  border-radius: 999px;
+  background: var(--bg-basalt);
+  border: 1px solid var(--border-strong);
+}
+
+.tier-pip.is-filled {
+  background: var(--amber);
+  border-color: var(--amber-hover);
+}
+
+.shop-desc {
+  margin: 0;
+  font-size: 0.75rem;
+  color: var(--text-secondary);
+  line-height: 1.38;
+}
+
+.shop-next-hint {
+  margin: 0;
+  font-size: 0.7rem;
+  color: #5eead4;
+}
+
+.shop-actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 7px;
+  margin-top: 2px;
+}
+
+.shop-actions .btn {
+  padding: 6px 8px;
+  font-size: 0.74rem;
+}
+
+/* Match Power-Up Tactical Hotbar */
+.powerup-hotbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  background: var(--bg-slate);
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-sm);
+  flex-wrap: wrap;
+}
+
+.hotbar-slots {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  flex: 1;
+}
+
+.hotbar-slot {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-obsidian);
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 0.74rem;
+  cursor: pointer;
+  transition: border-color 0.14s ease, background-color 0.14s ease, transform 0.08s ease;
+}
+
+.hotbar-slot:hover {
+  border-color: var(--amber);
+  background: var(--bg-elevated);
+}
+
+.hotbar-slot:active {
+  transform: translateY(1px);
+}
+
+.hotbar-slot.is-empty {
+  opacity: 0.62;
+  border-style: dashed;
+}
+
+.hotbar-slot.is-active-buff {
+  border-color: var(--teal);
+  background: rgba(20, 184, 166, 0.16);
+  box-shadow: 0 0 0 1px rgba(20, 184, 166, 0.35);
+}
+
+.hotbar-key {
+  font-family: var(--font-mono);
+  font-size: 0.66rem;
+  color: var(--text-secondary);
+  background: var(--bg-basalt);
+  border: 1px solid var(--border-hairline);
+  border-radius: 3px;
+  padding: 1px 4px;
+}
+
+.hotbar-icon {
+  font-size: 0.88rem;
+  line-height: 1;
+}
+
+.hotbar-tier {
+  font-size: 0.65rem;
+  font-weight: 700;
+  color: #fde68a;
+}
+
+.hotbar-charges {
+  min-width: 18px;
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+  font-size: 0.68rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+
+.hotbar-slot.is-empty .hotbar-charges {
+  color: var(--amber);
+}
+
+.hotbar-throw-btn {
+  padding: 5px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid rgba(239, 68, 68, 0.5);
+  background: rgba(239, 68, 68, 0.16);
+  color: #fecaca;
+  font-family: inherit;
+  font-size: 0.74rem;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.hotbar-throw-btn:hover {
+  background: rgba(239, 68, 68, 0.28);
+  border-color: var(--crimson);
+}
+
 
