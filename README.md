@@ -21,7 +21,8 @@ Operatives navigate a shared dark `19 × 13` subterranean grid from West staging
 ├── .htaccess               # Apache guard preventing directory listing & static access to backend/SQLite files
 ├── deploy/
 │   └── xampp/
-│       ├── httpd-vhosts-echoes.conf    # XAMPP Apache VirtualHost + WebSocket reverse-proxy config
+│       ├── setup-xampp-1111.bat        # One-click Admin script: configures Apache port 1111 + firewall + backend
+│       ├── httpd-vhosts-echoes.conf    # XAMPP Apache VirtualHost + WebSocket reverse-proxy config (Port 1111)
 │       ├── start-background.bat        # Launch Node backend silently in background (no pm2 needed)
 │       ├── stop-background.bat         # Stop background Node backend on port 3000
 │       └── install-autostart-admin.bat # Register Windows boot auto-start task (Run as Admin)
@@ -41,9 +42,9 @@ Operatives navigate a shared dark `19 × 13` subterranean grid from West staging
 
 ---
 
-## Offline Copy-Paste Deployment on `192.168.0.20` with XAMPP (`C:\xampp\htdocs\GAME`)
+## Offline Copy-Paste Deployment on `192.168.0.20` with XAMPP (`C:\xampp\htdocs\GAME`, Port `1111`)
 
-Because `192.168.0.20` has no internet access, update on your local PC first and copy the prepared folder (including `node_modules`) to the server.
+Because `192.168.0.20` has no internet access, update on your local PC first and copy the prepared folder (including `node_modules`) to the server. Hosting on Apache port `1111` leaves all existing port `80` sites in `C:\xampp\htdocs` completely untouched.
 
 ### 1. Prepare Updated Folder on Your Local PC
 In `D:\Users\USER\Workspaces\htdocs\GAME`:
@@ -58,36 +59,21 @@ npm test
 1. On `192.168.0.20`, make sure **Node.js v22.5+ or v24** is installed (if not, copy the Windows `.msi` installer from your local PC and install it offline).
 2. If replacing an existing copy on `192.168.0.20`, run `C:\xampp\htdocs\GAME\deploy\xampp\stop-background.bat` first.
 3. Copy your local `GAME` folder (including `node_modules`) into `C:\xampp\htdocs\GAME` on `192.168.0.20`.
-   *(Tip: delete or omit `data\` when copying if you want a clean office database instead of local test accounts.)*
+4. To reset all test accounts and start with a fresh office database, delete `C:\xampp\htdocs\GAME\data` (or delete the 4 files inside it) before starting the server.
 
-### 3. Enable Proxy Modules in `C:\xampp\apache\conf\httpd.conf`
-Verify `Listen 80` is enabled for all interfaces, and uncomment (remove leading `#`) from all five lines:
-```apache
-LoadModule proxy_module modules/mod_proxy.so
-LoadModule proxy_http_module modules/mod_proxy_http.so
-LoadModule proxy_wstunnel_module modules/mod_proxy_wstunnel.so
-LoadModule rewrite_module modules/mod_rewrite.so
-Include conf/extra/httpd-vhosts.conf
-```
+### 3. One-Click Automatic XAMPP + Firewall + Backend Setup (`setup-xampp-1111.bat`)
+On `192.168.0.20`, right-click **`C:\xampp\htdocs\GAME\deploy\xampp\setup-xampp-1111.bat`** and select **Run as administrator**. It automatically:
+1. Backs up `httpd.conf` and `httpd-vhosts.conf`.
+2. Uncomments `mod_proxy`, `mod_proxy_http`, `mod_proxy_wstunnel`, `mod_rewrite`, `Include conf/extra/httpd-vhosts.conf`, and adds `Listen 1111` while preserving `Listen 80`.
+3. Adds `<VirtualHost *:1111>` routing both `http://192.168.0.20:1111/GAME/` and `http://192.168.0.20:1111/` (with WebSockets) to `127.0.0.1:3000`.
+4. Validates Apache syntax via `httpd.exe -t` (with automatic rollback on error).
+5. Opens TCP port `1111` on Windows Firewall and launches `node --no-warnings server.js` silently in the background.
 
-### 4. Add VirtualHost to `C:\xampp\apache\conf\extra\httpd-vhosts.conf`
-Copy **Option A** (hosts at `http://192.168.0.20/GAME/` while keeping all other `C:\xampp\htdocs` apps working) or **Option B** (dedicated `http://192.168.0.20/`) from [`deploy/xampp/httpd-vhosts-echoes.conf`](deploy/xampp/httpd-vhosts-echoes.conf), then **restart Apache** in the XAMPP Control Panel.
+Afterwards, click **Stop** then **Start** next to **Apache** in the XAMPP Control Panel (if Apache is not running as a service).
 
-### 5. Start the Node Backend Silently Offline
-Run (or double-click) inside `C:\xampp\htdocs\GAME`:
-```cmd
-cd /d C:\xampp\htdocs\GAME
-deploy\xampp\start-background.bat
-```
-- No `pm2` or internet needed — Node stays running in the background on `127.0.0.1:3000` behind XAMPP port `80` (logs saved to `C:\xampp\htdocs\GAME\data\server.log`).
-- To stop it later, run `deploy\xampp\stop-background.bat`.
-- To auto-start automatically whenever `192.168.0.20` reboots, right-click `deploy\xampp\install-autostart-admin.bat` and click **Run as administrator**.
-
-### 6. Open Firewall TCP Port `80` on `192.168.0.20` (Admin `cmd.exe`)
-When using XAMPP Apache (`http://192.168.0.20/GAME/`), allow **TCP port 80** for your internal network:
-```cmd
-netsh advfirewall firewall add rule name="Echoes Beneath XAMPP HTTP (TCP 80)" dir=in action=allow protocol=TCP localport=80 profile=private,domain
-```
+- Optional boot auto-start: right-click `deploy\xampp\install-autostart-admin.bat` -> **Run as administrator**.
+- Stop backend anytime: run `deploy\xampp\stop-background.bat`.
+- Intranet URLs for coworkers: **`http://192.168.0.20:1111/GAME/`** or **`http://192.168.0.20:1111/`**.
 
 ### 7. Optional Environment Variables
 - `PORT` — Override listening port (default `3000`).
